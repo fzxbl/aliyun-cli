@@ -11,6 +11,7 @@ import (
 	"log"
 	"net/http"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -49,8 +50,31 @@ if ttl <= 0 then return 0 end
 redis.call('PSETEX', KEYS[1], ttl, ARGV[2])
 return 1`)
 
-func (s *service) wait(ctx context.Context, token, kind, id string, msg object) (string, error) {
-	owner := kind + id
+type cardIdentity struct {
+	Requester, Recipient, IdentityType string
+}
+
+func (s *service) validCaller(c cardIdentity) bool {
+	return s.users[c.Requester] && c.Requester != "" && c.IdentityType == s.feishu.recipientType() && c.Recipient != "" && strings.TrimSpace(c.Recipient) == c.Recipient
+}
+
+// Store the complete binding server-side. Callback data never supplies the business principal.
+func (s *service) pendingCaller(owner, kind string) (c cardIdentity, ok bool) {
+	if !strings.HasPrefix(owner, kind) || json.Unmarshal([]byte(owner[len(kind):]), &c) != nil {
+		return c, false
+	}
+	return c, s.validCaller(c)
+}
+
+func (s *service) wait(ctx context.Context, token, kind string, caller cardIdentity, msg object) (string, error) {
+	if !s.validCaller(caller) {
+		return "", errors.New("trusted Feishu recipient required")
+	}
+	binding, err := json.Marshal(caller)
+	if err != nil {
+		return "", err
+	}
+	owner := kind + string(binding)
 	key := s.prefix + "pending:" + token
 	ok, err := s.db.SetNX(ctx, key, owner, waitLimit).Result()
 	if err != nil || !ok {
@@ -61,7 +85,7 @@ func (s *service) wait(ctx context.Context, token, kind, id string, msg object) 
 		defer cancel()
 		s.db.Del(c, key)
 	}()
-	if err := s.feishu.sendMessage(ctx, id, "interactive", msg); err != nil {
+	if err := s.feishu.sendMessage(ctx, caller.Recipient, "interactive", msg); err != nil {
 		return "", errors.New("cannot deliver Feishu card")
 	}
 	tick := time.NewTicker(350 * time.Millisecond)
@@ -102,16 +126,16 @@ func summary(params object) string {
 	}
 	return string(b)
 }
-func (s *service) confirm(ctx context.Context, id string, in invocation, purpose string) error {
+func (s *service) confirm(ctx context.Context, caller cardIdentity, in invocation, purpose string) error {
 	ctx, cancel := context.WithTimeout(ctx, waitLimit)
 	defer cancel()
 	token := randomID()
 	if len(purpose) > 300 {
 		purpose = "[说明过长]"
 	}
-	body := fmt.Sprintf("身份模式 %s · 发起人 %s\n操作 %s / %s\n地域 %s\n参数 %s\n调用目的（模型提供）%s\n仅同意本次操作，5 分钟内有效。", s.mode, id, in.Product, in.Action, in.Region, summary(in.Parameters), purpose)
+	body := fmt.Sprintf("身份模式 %s · 发起人 %s\n操作 %s / %s\n地域 %s\n参数 %s\n调用目的（模型提供）%s\n仅同意本次操作，5 分钟内有效。", s.mode, caller.Requester, in.Product, in.Action, in.Region, summary(in.Parameters), purpose)
 	msg := card("阿里云操作确认", body, decisionButton(token, "approve", "同意", "primary"), decisionButton(token, "reject", "拒绝", "danger"))
-	v, err := s.wait(ctx, token, "C", id, msg)
+	v, err := s.wait(ctx, token, "C", caller, msg)
 	if err != nil {
 		return err
 	}
@@ -129,25 +153,36 @@ func (s *service) feishuCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p, _, err := decodeFeishuPayload(raw, s.encryptKey)
-	v, id := p.value(), p.operator()
-	if err != nil || v.NS != "aliyun" || !s.users[id] || len(v.Token) != 43 {
+	v, id := p.value(), p.operator(s.feishu.recipientType())
+	if err != nil || v.NS != "aliyun" || id == "" || len(v.Token) != 43 {
 		http.Error(w, "invalid callback", 403)
 		return
 	}
-	expected, result, label := "C"+id, "rejected", "已拒绝，未执行"
+	kind, result, label := "C", "rejected", "已拒绝，未执行"
 	switch v.Action {
 	case "approve":
 		result = "approved"
 		label = "已同意本次调用"
 	case "reject":
 	case "cancel":
-		expected = "L" + id
+		kind = "L"
 		label = "已取消登录"
 	default:
 		http.Error(w, "invalid action", 400)
 		return
 	}
-	n, err := decide.Run(r.Context(), s.db, []string{s.prefix + "pending:" + v.Token}, expected, result).Int()
+	key := s.prefix + "pending:" + v.Token
+	expected, err := s.db.Get(r.Context(), key).Result()
+	if err != nil && err != redis.Nil {
+		http.Error(w, "unavailable", 503)
+		return
+	}
+	caller, ok := s.pendingCaller(expected, kind)
+	if !ok || caller.Recipient != id {
+		http.Error(w, "invalid or expired callback", 403)
+		return
+	}
+	n, err := decide.Run(r.Context(), s.db, []string{key}, expected, result).Int()
 	if err != nil {
 		http.Error(w, "unavailable", 503)
 		return

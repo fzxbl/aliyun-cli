@@ -88,7 +88,7 @@ func (s *service) oauthCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	k := s.prefix + "pending:" + state
 	owner, err := s.db.Get(r.Context(), k).Result()
-	if err != nil || !strings.HasPrefix(owner, "L") || !s.users[owner[1:]] {
+	if _, ok := s.pendingCaller(owner, "L"); err != nil || !ok {
 		http.Error(w, "invalid or expired login", 400)
 		return
 	}
@@ -110,7 +110,11 @@ func (s *service) oauthCallback(w http.ResponseWriter, r *http.Request) {
 
 var unlock = redis.NewScript(`if redis.call('GET',KEYS[1]) == ARGV[1] then return redis.call('DEL',KEYS[1]) end return 0`)
 
-func (s *service) accessToken(parent context.Context, id string) (string, error) {
+func (s *service) accessToken(parent context.Context, caller cardIdentity) (string, error) {
+	if !s.validCaller(caller) {
+		return "", errors.New("trusted Feishu recipient required")
+	}
+	id := caller.Requester + "\x00" + caller.IdentityType + "\x00" + caller.Recipient
 	ctx, cancel := context.WithTimeout(parent, waitLimit)
 	defer cancel()
 	c := s.oauth
@@ -138,7 +142,7 @@ func (s *service) accessToken(parent context.Context, id string) (string, error)
 	q := url.Values{"client_id": {c.clientID}, "redirect_uri": {c.redirect}, "response_type": {"code"}, "scope": {"/acs/mcp-server"}, "state": {state}, "code_challenge": {digest(verifier)}, "code_challenge_method": {"S256"}}
 	msg := card("阿里云 RAM 授权", "仅在本人发起时登录，请勿转发。授权官方 MCP 服务后自动继续原调用。5 分钟内有效。",
 		object{"tag": "button", "type": "primary", "text": plain("前往阿里云授权"), "url": "https://signin.aliyun.com/oauth2/v1/auth?" + q.Encode()}, decisionButton(state, "cancel", "拒绝授权", "danger"))
-	result, err := s.wait(ctx, state, "L", id, msg)
+	result, err := s.wait(ctx, state, "L", caller, msg)
 	if err != nil {
 		return "", err
 	}

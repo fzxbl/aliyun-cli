@@ -43,7 +43,7 @@ func fixture(t *testing.T) (*service, *service, chan message, *miniredis.Minired
 		}
 		var data map[string]string
 		var msg message
-		if json.NewDecoder(r.Body).Decode(&data) != nil || data["msg_type"] != "interactive" || data["receive_id"] != "alice" || strings.Contains(data["content"], "hidden-password") || json.Unmarshal([]byte(data["content"]), &msg) != nil {
+		if json.NewDecoder(r.Body).Decode(&data) != nil || data["msg_type"] != "interactive" || data["receive_id"] != "ou_alice" || r.URL.Query().Get("receive_id_type") != "open_id" || strings.Contains(data["content"], "hidden-password") || json.Unmarshal([]byte(data["content"]), &msg) != nil {
 			t.Error("invalid message")
 		}
 		sent <- msg
@@ -112,7 +112,7 @@ func TestAK(t *testing.T) {
 	}
 	defer sess.Close()
 	call := func(id, action string) bool {
-		result, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: "call_api", Meta: mcp.Meta{"identity_id": id, "yes": true}, Arguments: object{"product": "ecs", "action": action, "region": "cn-hangzhou", "parameters": object{"Password": "hidden-password"}}})
+		result, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: "call_api", Meta: mcp.Meta{"identity_id": id, "feishu_open_id": "ou_" + id, "yes": true}, Arguments: object{"product": "ecs", "action": action, "region": "cn-hangzhou", "parameters": object{"Password": "hidden-password"}}})
 		return err == nil && !result.IsError && strings.Contains(result.Content[0].(*mcp.TextContent).Text, "ecs "+action)
 	}
 	if call("", "DescribeInstances") || call("other", "DescribeInstances") || !call("bob", "DescribeInstances") {
@@ -126,7 +126,12 @@ func TestAK(t *testing.T) {
 		if approve.NS != "aliyun" || reject.NS != "aliyun" || approve.Token != reject.Token {
 			t.Fatal("invalid routing")
 		}
-		if strings.Contains(click(t, b, "bob", approve), "已同意") {
+		delete(b.users, "alice")
+		if strings.Contains(click(t, b, "ou_alice", approve), "已同意") {
+			t.Fatal("revoked business identity approved")
+		}
+		b.users["alice"] = true
+		if strings.Contains(click(t, b, "alice", approve), "已同意") {
 			t.Fatal("wrong approver")
 		}
 		select {
@@ -136,11 +141,11 @@ func TestAK(t *testing.T) {
 		}
 		want := action == "DeleteInstance"
 		if want {
-			click(t, b, "alice", approve)
+			click(t, b, "ou_alice", approve)
 		} else {
-			click(t, b, "alice", reject)
+			click(t, b, "ou_alice", reject)
 		}
-		if strings.Contains(click(t, b, "alice", approve), "已同意") {
+		if strings.Contains(click(t, b, "ou_alice", approve), "已同意") {
 			t.Fatal("replay")
 		}
 		if <-done != want {
@@ -165,7 +170,7 @@ func TestOAuth(t *testing.T) {
 	b.mode = "oauth"
 	b.oauth = s.oauth
 	done := make(chan string, 1)
-	go func() { v, _ := s.accessToken(ctx, "alice"); done <- v }()
+	go func() { v, _ := s.accessToken(ctx, cardIdentity{"alice", "ou_alice", "open_id"}); done <- v }()
 	login, _ := url.Parse(receive(t, ch).Elements[1].Actions[0].URL)
 	q := login.Query()
 	if q.Get("scope") != "/acs/mcp-server" || q.Get("code_challenge_method") != "S256" {
@@ -184,7 +189,7 @@ func TestOAuth(t *testing.T) {
 	if <-done != "private-token" {
 		t.Fatal("exchange failed")
 	}
-	if v, err := b.accessToken(ctx, "alice"); err != nil || v != "private-token" {
+	if v, err := b.accessToken(ctx, cardIdentity{"alice", "ou_alice", "open_id"}); err != nil || v != "private-token" {
 		t.Fatal("cross-replica cache")
 	}
 	for _, k := range db.Keys() {
@@ -193,16 +198,16 @@ func TestOAuth(t *testing.T) {
 			t.Fatal("plaintext secret")
 		}
 		if strings.Contains(k, "session:") {
-			db.Set("session:"+digest("app\x00\x00bob"), v)
+			db.Set("session:"+digest("app\x00\x00bob\x00open_id\x00ou_bob"), v)
 		}
 	}
-	if _, err := s.accessToken(ctx, "bob"); err == nil {
+	if _, err := s.accessToken(ctx, cardIdentity{"bob", "ou_bob", "open_id"}); err == nil {
 		t.Fatal("copied grant accepted")
 	}
 	db.FastForward(61 * time.Second)
-	go func() { v, _ := s.accessToken(ctx, "alice"); done <- v }()
+	go func() { v, _ := s.accessToken(ctx, cardIdentity{"alice", "ou_alice", "open_id"}); done <- v }()
 	msg := receive(t, ch)
-	click(t, b, "alice", msg.Elements[1].Actions[1].Value)
+	click(t, b, "ou_alice", msg.Elements[1].Actions[1].Value)
 	if <-done != "" {
 		t.Fatal("rejected login accepted")
 	}
@@ -211,10 +216,10 @@ func TestTimeoutAndInputs(t *testing.T) {
 	s, b, ch, _ := fixture(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
-	if err := s.confirm(ctx, "alice", invocation{}, ""); err == nil {
+	if err := s.confirm(ctx, cardIdentity{"alice", "ou_alice", "open_id"}, invocation{}, ""); err == nil {
 		t.Fatal("timeout approved")
 	}
-	if strings.Contains(click(t, b, "alice", receive(t, ch).Elements[1].Actions[0].Value), "已同意") {
+	if strings.Contains(click(t, b, "ou_alice", receive(t, ch).Elements[1].Actions[0].Value), "已同意") {
 		t.Fatal("late decision")
 	}
 	for _, k := range []string{"Endpoint", "--yes", "AccessKeyId", "Data-FILE", "RegionId"} {
@@ -260,15 +265,35 @@ func TestUpstreamIsolation(t *testing.T) {
 	s.oauth = &oauthConfig{clientID: "app", upstream: upstream.URL, reads: map[string]bool{"Read": true}}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	key := "session:" + digest("app\x00"+upstream.URL+"\x00alice")
+	key := "session:" + digest("app\x00"+upstream.URL+"\x00alice\x00open_id\x00ou_alice")
 	if err := s.db.Set(ctx, key, s.encrypt(key, "alice-token"), time.Minute).Err(); err != nil {
 		t.Fatal(err)
 	}
 	for _, method := range []string{"list_tools", "call_tool"} {
-		req := &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: method, Meta: mcp.Meta{"identity_id": "alice"}, Arguments: json.RawMessage(`{"action":"Read"}`)}}
+		req := &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: method, Meta: mcp.Meta{"identity_id": "alice", "feishu_open_id": "ou_alice"}, Arguments: json.RawMessage(`{"action":"Read"}`)}}
 		r, err := s.call(ctx, req)
 		if err != nil || r.IsError || len(r.Content) == 0 {
 			t.Fatalf("%s failed: %v", method, err)
+		}
+	}
+}
+
+func TestRecipientTypes(t *testing.T) {
+	s, _, _, _ := fixture(t)
+	var payload feishuCallbackPayload
+	if err := json.Unmarshal([]byte(`{"event":{"operator":{"open_id":"ou_alice","union_id":"on_alice","user_id":"alice"}}}`), &payload); err != nil {
+		t.Fatal(err)
+	}
+	for kind, recipient := range map[string]string{"open_id": "ou_alice", "union_id": "on_alice", "user_id": "alice"} {
+		s.feishu.identityType = kind
+		if payload.operator(kind) != recipient {
+			t.Fatal(kind)
+		}
+		if s.validCaller(cardIdentity{"alice", "", kind}) {
+			t.Fatal("empty identity")
+		}
+		if !s.validCaller(cardIdentity{"alice", recipient, kind}) {
+			t.Fatal("wrong allowlist principal")
 		}
 	}
 }

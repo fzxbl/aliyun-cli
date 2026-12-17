@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"sync"
 	"time"
@@ -23,8 +24,15 @@ const (
 	feishuDefaultBaseURL = "https://open.feishu.cn"
 )
 
-// feishuClient 是最小飞书客户端，仅依赖标准库，并缓存 tenant_access_token。
+func (c *feishuClient) recipientType() string {
+	if c.identityType == "" {
+		return "open_id"
+	}
+	return c.identityType
+}
+
 type feishuClient struct {
+	identityType     string
 	appID, appSecret string
 
 	baseURL string
@@ -60,6 +68,7 @@ func (c *feishuClient) doJSON(ctx context.Context, path, bearer string, payload 
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
+		log.Printf("feishu_transport_failed path=%q error_type=%T", path, err)
 		return err
 	}
 	defer resp.Body.Close()
@@ -67,8 +76,19 @@ func (c *feishuClient) doJSON(ctx context.Context, path, bearer string, payload 
 	if err != nil {
 		return err
 	}
-	if resp.StatusCode/100 != 2 {
-		return fmt.Errorf("feishu %s: http %d", path, resp.StatusCode)
+	// Do not log response bodies: they may contain credentials or card contents.
+	var status struct {
+		Code int `json:"code"`
+	}
+	if err := json.Unmarshal(body, &status); err != nil || resp.StatusCode/100 != 2 || status.Code != 0 {
+		log.Printf("feishu_request_failed path=%q http=%d code=%d log_id=%.128q", path, resp.StatusCode, status.Code, resp.Header.Get("X-Tt-Logid"))
+		if resp.StatusCode/100 != 2 {
+			return fmt.Errorf("feishu %s: http %d code %d", path, resp.StatusCode, status.Code)
+		}
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("feishu %s: code %d", path, status.Code)
 	}
 	return json.Unmarshal(body, out)
 }
@@ -80,8 +100,6 @@ func (c *feishuClient) tenantToken(ctx context.Context) (string, error) {
 		return c.token, nil
 	}
 	var res struct {
-		Code   int    `json:"code"`
-		Msg    string `json:"msg"`
 		Token  string `json:"tenant_access_token"`
 		Expire int    `json:"expire"`
 	}
@@ -90,8 +108,8 @@ func (c *feishuClient) tenantToken(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if res.Code != 0 || res.Token == "" {
-		return "", fmt.Errorf("feishu tenant_access_token: code %d: %s", res.Code, res.Msg)
+	if res.Token == "" {
+		return "", fmt.Errorf("feishu tenant_access_token: missing token")
 	}
 	// 提前 60 秒过期，避免边界时刻使用失效 token。
 	ttl := time.Duration(res.Expire)*time.Second - 60*time.Second
@@ -131,7 +149,7 @@ func feishuDecrypt(encrypt, key string) (string, error) {
 	return string(data[:len(data)-n]), nil
 }
 
-func (c *feishuClient) sendMessage(ctx context.Context, openID, kind string, body interface{}) error {
+func (c *feishuClient) sendMessage(ctx context.Context, recipient, kind string, body interface{}) error {
 	tat, err := c.tenantToken(ctx)
 	if err != nil {
 		return err
@@ -140,20 +158,14 @@ func (c *feishuClient) sendMessage(ctx context.Context, openID, kind string, bod
 	if err != nil {
 		return err
 	}
-	var res struct {
-		Code int    `json:"code"`
-		Msg  string `json:"msg"`
-	}
-	err = c.doJSON(ctx, "/open-apis/im/v1/messages?receive_id_type=open_id", tat, map[string]string{
-		"receive_id": openID,
+	var res struct{}
+	err = c.doJSON(ctx, "/open-apis/im/v1/messages?receive_id_type="+c.recipientType(), tat, map[string]string{
+		"receive_id": recipient,
 		"msg_type":   kind,
 		"content":    string(content),
 	}, &res)
 	if err != nil {
 		return err
-	}
-	if res.Code != 0 {
-		return fmt.Errorf("feishu send message: code %d: %s", res.Code, res.Msg)
 	}
 	return nil
 }
@@ -167,23 +179,23 @@ func verifyFeishuCardSignature(timestamp, nonce, encryptKey, rawBody, signature 
 
 const maxFeishuCallbackBody = 1 << 20
 
+type feishuIDs struct {
+	OpenID  string `json:"open_id"`
+	UserID  string `json:"user_id"`
+	UnionID string `json:"union_id"`
+}
+
 type feishuCallbackPayload struct {
-	// Encrypt 在加密模式下承载整个密文信封 {"encrypt":...}。
 	Encrypt   string `json:"encrypt"`
 	Type      string `json:"type"`
 	Challenge string `json:"challenge"`
-	OpenID    string `json:"open_id"`
-	Operator  struct {
-		OpenID string `json:"open_id"`
-	} `json:"operator"`
-	Action feishuCallbackAction `json:"action"`
-	// Event 承载事件订阅 card.action.trigger（schema 2.0）的点击人与按钮数据。
-	Event struct {
-		OpenID   string `json:"open_id"`
-		Operator struct {
-			OpenID string `json:"open_id"`
-		} `json:"operator"`
-		Action feishuCallbackAction `json:"action"`
+	feishuIDs
+	Operator feishuIDs            `json:"operator"`
+	Action   feishuCallbackAction `json:"action"`
+	Event    struct {
+		feishuIDs
+		Operator feishuIDs            `json:"operator"`
+		Action   feishuCallbackAction `json:"action"`
 	} `json:"event"`
 }
 
@@ -220,9 +232,18 @@ func (p feishuCallbackPayload) value() feishuActionValue {
 	return p.Event.Action.parse()
 }
 
-// operator 取点击人（open_id，由飞书填充、不可伪造）：顶层/event 下各处回退。
-func (p feishuCallbackPayload) operator() string {
-	for _, id := range []string{p.Operator.OpenID, p.OpenID, p.Event.Operator.OpenID, p.Event.OpenID} {
+// Only compare the ID type used to send the card, never a different namespace.
+func (p feishuCallbackPayload) operator(kind string) string {
+	for _, ids := range []feishuIDs{p.Operator, p.feishuIDs, p.Event.Operator, p.Event.feishuIDs} {
+		var id string
+		switch kind {
+		case "open_id":
+			id = ids.OpenID
+		case "user_id":
+			id = ids.UserID
+		case "union_id":
+			id = ids.UnionID
+		}
 		if id != "" {
 			return id
 		}

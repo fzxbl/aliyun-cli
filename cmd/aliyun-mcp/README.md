@@ -14,9 +14,9 @@ Install both binaries in `/usr/local/bin` and run `aliyun-mcp` as a non-root use
 
 ## Trust boundary
 
-Only a trusted gateway may call `POST /aliyun/mcp` on port 8889. Set `ALIYUN_MCP_TOKEN` to a random bearer secret of at least 32 characters. The gateway must authenticate users and replace `params._meta.identity_id` on every tool call with the verified Feishu open ID. Anyone holding the bearer can impersonate an allowed requester. Use TLS or a protected network, and configure timeouts for up to five minutes per human interaction plus execution.
+Only a trusted gateway may call `POST /aliyun/mcp` on port 8889. Set `ALIYUN_MCP_TOKEN` to a random bearer secret of at least 32 characters. The gateway must authenticate users and replace `params._meta.identity_id` on every tool call with the business ID and `params._meta.feishu_<type>` with the same user’s verified Feishu recipient ID (`ALIYUN_FEISHU_IDENTITY_TYPE`: open_id by default, user_id or union_id). Anyone holding the bearer can impersonate an allowed requester. Use TLS or a protected network, and configure timeouts for up to five minutes per human interaction plus execution.
 
-Set `MCP_ALLOWED_USERS` to comma-separated Feishu open IDs and configure `FEISHU_APP_ID`, `FEISHU_APP_SECRET`, `FEISHU_CARD_ENCRYPT_KEY`, `REDIS_ADDR`, `REDIS_PASSWORD` and optionally `REDIS_USERNAME`. Use an isolated Redis instance or database per environment. The Feishu app must be able to send private messages. Forward signed interactive callbacks with `value.ns=aliyun` to `POST /aliyun/feishu/callback`, preserving the body and X-Lark headers. Keep this route private. Readiness at `GET /ready` checks Redis.
+Set `MCP_ALLOWED_USERS` to comma-separated business IDs and configure `FEISHU_APP_ID`, `FEISHU_APP_SECRET`, `FEISHU_CARD_ENCRYPT_KEY`, `REDIS_ADDR`, `REDIS_PASSWORD` and optionally `REDIS_USERNAME`. Use an isolated Redis instance or database per environment. The Feishu app must be able to send private messages. Forward signed interactive callbacks with `value.ns=aliyun` to `POST /aliyun/feishu/callback`, preserving the body and X-Lark headers. Keep this route private. Readiness at `GET /ready` checks Redis.
 
 ## Shared RAM credentials
 

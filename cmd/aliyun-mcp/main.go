@@ -51,6 +51,12 @@ func main() {
 		users: map[string]bool{}, cli: "/usr/local/bin/aliyun", prefix: "aliyun:mcp:v1:" + required("FEISHU_APP_ID") + ":",
 		feishu: newFeishuClient(required("FEISHU_APP_ID"), required("FEISHU_APP_SECRET")),
 		db:     redis.NewClient(&redis.Options{Addr: required("REDIS_ADDR"), Username: os.Getenv("REDIS_USERNAME"), Password: required("REDIS_PASSWORD"), ContextTimeoutEnabled: true})}
+	s.feishu.identityType = strings.TrimSpace(os.Getenv("ALIYUN_FEISHU_IDENTITY_TYPE"))
+	switch s.feishu.recipientType() {
+	case "open_id", "user_id", "union_id":
+	default:
+		log.Fatal("invalid ALIYUN_FEISHU_IDENTITY_TYPE")
+	}
 	for _, id := range strings.Split(required("MCP_ALLOWED_USERS"), ",") {
 		if id = strings.TrimSpace(id); id != "" {
 			s.users[id] = true
@@ -133,6 +139,9 @@ func (s *service) call(ctx context.Context, req *mcp.CallToolRequest) (*mcp.Call
 	if !s.users[id] || id == "" {
 		return nil, errors.New("trusted allowlisted identity required")
 	}
+	kind := s.feishu.recipientType()
+	recipient, _ := p.Meta["feishu_"+kind].(string)
+	caller := cardIdentity{Requester: id, Recipient: recipient, IdentityType: kind}
 	var in invocation
 	if len(p.Arguments) > 0 {
 		dec := json.NewDecoder(bytes.NewReader(p.Arguments))
@@ -159,7 +168,7 @@ func (s *service) call(ctx context.Context, req *mcp.CallToolRequest) (*mcp.Call
 		}
 		// Pin the user's token before asking for operation-specific consent.
 		var err error
-		token, err = s.accessToken(ctx, id)
+		token, err = s.accessToken(ctx, caller)
 		if err != nil {
 			return nil, err
 		}
@@ -178,7 +187,7 @@ func (s *service) call(ctx context.Context, req *mcp.CallToolRequest) (*mcp.Call
 		if summary(in.Parameters) == "[参数过长]" {
 			return nil, errors.New("parameters too long for confirmation")
 		}
-		if err := s.confirm(ctx, id, in, purpose); err != nil {
+		if err := s.confirm(ctx, caller, in, purpose); err != nil {
 			return nil, err
 		}
 	}
