@@ -89,17 +89,17 @@ var implementation = &mcp.Implementation{Name: "aliyun-cli", Version: "1.0.0"}
 func (s *service) routes() http.Handler {
 	srv := mcp.NewServer(implementation, nil)
 	props := object{"action": object{"type": "string"}, "parameters": object{"type": "object"}}
-	add := func(name, desc string, properties object, required []string) {
-		srv.AddTool(&mcp.Tool{Name: name, Description: desc, InputSchema: object{"type": "object", "properties": properties, "required": required, "additionalProperties": false}}, s.call)
+	add := func(name, title, desc string, properties object, required []string) {
+		srv.AddTool(&mcp.Tool{Name: name, Title: title, Description: desc, InputSchema: object{"type": "object", "properties": properties, "required": required, "additionalProperties": false}}, s.call)
 	}
 	if s.mode == "ak" {
 		props["product"] = object{"type": "string", "enum": slices.Sorted(maps.Keys(catalog()))}
 		props["region"] = object{"type": "string"}
-		add("describe_api", "List APIs for product, or describe one API by action without calling the cloud.", object{"product": props["product"], "action": props["action"]}, []string{"product"})
-		add("call_api", "Run an Alibaba Cloud API via Aliyun CLI with shared RAM credentials. Use PascalCase action and flat API parameters. Writes and sensitive reads require Feishu approval.", props, []string{"product", "action", "region"})
+		add("describe_api", "按产品列出阿里云 API，或查看指定操作的参数，无需访问云资源", "List APIs for product, or describe one API by action without calling the cloud.", object{"product": props["product"], "action": props["action"]}, []string{"product"})
+		add("call_api", "调用阿里云 API 查询或变更资源，写入和敏感读取需飞书审批", "Run an Alibaba Cloud API via Aliyun CLI with shared RAM credentials. Use PascalCase action and flat API parameters. Writes and sensitive reads require Feishu approval.", props, []string{"product", "action", "region"})
 	} else {
-		add("list_tools", "List tools on the configured official Alibaba Cloud MCP server.", object{}, []string{})
-		add("call_tool", "Call a tool returned by list_tools. Set action to its exact name and parameters to its arguments.", props, []string{"action"})
+		add("list_tools", "列出已配置的阿里云官方 MCP 服务提供的工具", "List tools on the configured official Alibaba Cloud MCP server.", object{}, []string{})
+		add("call_tool", "按工具名和参数调用阿里云官方 MCP 工具", "Call a tool returned by list_tools. Set action to its exact name and parameters to its arguments.", props, []string{"action"})
 	}
 	m := http.NewServeMux()
 	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})

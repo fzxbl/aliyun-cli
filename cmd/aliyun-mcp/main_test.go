@@ -94,6 +94,39 @@ func receive(t *testing.T, ch chan message) message {
 		return message{}
 	}
 }
+func TestToolTitles(t *testing.T) {
+	for mode, names := range map[string][]string{"ak": {"describe_api", "call_api"}, "oauth": {"list_tools", "call_tool"}} {
+		t.Run(mode, func(t *testing.T) {
+			s, _, _, _ := fixture(t)
+			s.mode = mode
+			server := httptest.NewServer(s.routes())
+			defer server.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			client := mcp.NewClient(implementation, nil)
+			sess, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: server.URL + "/aliyun/mcp", HTTPClient: &http.Client{Transport: bearerTransport("trusted")}, DisableStandaloneSSE: true}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sess.Close()
+			result, err := sess.ListTools(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			titles := map[string]string{}
+			for _, tool := range result.Tools {
+				if !strings.Contains(tool.Title, "阿里云") || len([]rune(tool.Title)) > 40 || tool.Description == "" || tool.InputSchema == nil {
+					t.Fatalf("incomplete tool %s: %q", tool.Name, tool.Title)
+				}
+				titles[tool.Name] = tool.Title
+			}
+			if len(titles) != 2 || titles[names[0]] == "" || titles[names[1]] == "" || titles[names[0]] == titles[names[1]] {
+				t.Fatalf("unexpected titles: %v", titles)
+			}
+		})
+	}
+}
+
 func TestAK(t *testing.T) {
 	s, b, ch, _ := fixture(t)
 	server := httptest.NewServer(s.routes())
