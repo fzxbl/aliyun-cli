@@ -44,13 +44,18 @@ func delegatedRequest(t *testing.T, args, bindings object, effect string, approv
 
 func delegatedUserRequest(t *testing.T, args, bindings object, effect string, approve bool, user, tenant string) (*confirmclient.Client, *mcp.CallToolRequest, *atomic.Int32) {
 	t.Helper()
-	identity := user
-	if identity == "" {
-		identity = "ou_alice"
-	}
 	tool := "call_api"
 	if args["product"] == nil {
 		tool = "call_tool"
+	}
+	return signedToolRequest(t, tool, args, bindings, effect, approve, user, tenant)
+}
+
+func signedToolRequest(t *testing.T, tool string, args, bindings object, effect string, approve bool, user, tenant string) (*confirmclient.Client, *mcp.CallToolRequest, *atomic.Int32) {
+	t.Helper()
+	identity := user
+	if identity == "" {
+		identity = "ou_alice"
 	}
 	raw, _ := json.Marshal(args)
 	secret := strings.Repeat("s", 32)
@@ -86,8 +91,11 @@ func delegatedUserRequest(t *testing.T, args, bindings object, effect string, ap
 		json.NewEncoder(w).Encode(record)
 	}))
 	t.Cleanup(endpoint.Close)
-	cfg, _ := json.Marshal(object{"issuer": "1234abcd", "agent_id": "cloud", "url": endpoint.URL, "secret_env": "A2A_MCP_SECRET", "service": "ops",
-		"scopes": []object{{"skill_id": "cloud.call", "tool": tool, "resource": "test", "effect": effect, "bindings": bindings}}})
+	scope := object{"skill_id": "cloud.call", "tool": tool, "resource": "test", "effect": effect, "bindings": bindings}
+	if effect == "managed" {
+		scope = object{"skill_id": "*", "tool": "*", "resource": "*", "effect": "managed", "bindings": object{}}
+	}
+	cfg, _ := json.Marshal(object{"issuer": "1234abcd", "agent_id": "cloud", "url": endpoint.URL, "secret_env": "A2A_MCP_SECRET", "service": "ops", "scopes": []object{scope}})
 	t.Setenv("MCP_CONFIRM_CONFIG", string(cfg))
 	t.Setenv("A2A_MCP_SECRET", secret)
 	t.Setenv("ALIYUN_MCP_TOKEN", strings.Repeat("t", 32))
@@ -256,8 +264,15 @@ func TestManagedScopeValidation(t *testing.T) {
 		{"oauth", "call_tool", "write", oa, true},
 		{"oauth", "call_tool", "read", oa, false},
 		{"oauth", "call_tool", "read", map[string]string{"action": "List"}, true},
+		{"ak", "*", "managed", map[string]string{}, false},
+		{"oauth", "*", "managed", map[string]string{}, true},
+		{"oauth", "*", "managed", nil, false},
+		{"oauth", "call_tool", "managed", oa, false},
 	} {
 		scope := confirmclient.Scope{Tool: tc.tool, Effect: tc.effect, Bindings: tc.bindings}
+		if tc.effect == "managed" {
+			scope.SkillID, scope.Resource = "*", "*"
+		}
 		s := &service{mode: tc.mode, infra: &confirmclient.Client{Config: confirmclient.Config{Scopes: []confirmclient.Scope{scope}}}, oauth: &oauthConfig{reads: map[string]bool{"List": true}}}
 		if err := s.validateScopes(); (err == nil) != tc.ok {
 			t.Errorf("scope %+v in %s: %v", scope, tc.mode, err)
@@ -306,5 +321,81 @@ func TestDelegatedOAuth(t *testing.T) {
 		if (err == nil && result != nil && !result.IsError) != approve || len(sent) != 0 || hits.Load() != executed.Load() || (executed.Load() == 1) != approve {
 			t.Fatalf("unexpected OAuth dispatch (exchanges=%d, executions=%d, err=%v)", hits.Load(), executed.Load(), err)
 		}
+	}
+}
+
+func TestManagedOAuthPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name, tool              string
+		args                    object
+		approve, claim, success bool
+		forms, claims, calls    int32
+	}{
+		{"discovery", "list_tools", object{}, false, false, true, 0, 0, 0},
+		{"safe tool", "call_tool", object{"action": "Read"}, false, false, true, 0, 0, 1},
+		{"other tool", "call_tool", object{"action": "Change"}, true, true, true, 1, 1, 1},
+		{"declined", "call_tool", object{"action": "Change"}, false, false, false, 1, 0, 0},
+		{"claim rejected", "call_tool", object{"action": "Change"}, true, false, false, 1, 1, 0},
+		{"case mismatch", "call_tool", object{"action": "read"}, false, false, false, 1, 0, 0},
+		{"sensitive field", "call_tool", object{"action": "Change", "parameters": object{"Password": "private"}}, true, true, false, 0, 0, 0},
+		{"ambiguous action", "call_tool", object{"Action": "Change", "action": "Read"}, true, true, false, 0, 0, 0},
+		{"operation during discovery", "list_tools", object{"action": "Change"}, true, true, false, 0, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			configureTestOAuth(t)
+			t.Setenv("MCP_ALLOWED_USERS", "alice")
+			_, req, hits := signedToolRequest(t, tc.tool, tc.args, nil, "managed", tc.claim, "alice", "tenant")
+			s := serviceFromEnv()
+			defer s.db.Close()
+			var calls, forms atomic.Int32
+			target := mcp.NewServer(implementation, nil)
+			for _, name := range []string{"Read", "Change"} {
+				target.AddTool(&mcp.Tool{Name: name, InputSchema: object{"type": "object"}}, func(_ context.Context, r *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+					if r.Params.Name != tc.args["action"] || r.Params.Meta[confirmclient.MetaKey] != nil || r.Params.Meta["identity_id"] != nil {
+						t.Error("wrong target or leaked delegation")
+					}
+					calls.Add(1)
+					return textResult("ok"), nil
+				})
+			}
+			h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return target }, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") != "Bearer existing-user-token" {
+					t.Error("not using the signed user's RAM grant")
+				}
+				h.ServeHTTP(w, r)
+			}))
+			defer upstream.Close()
+			s.oauth.upstream = upstream.URL
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			key := s.prefix + "session:" + digest("app\x00"+s.oauth.upstream+"\x00tenant\x00alice\x00user_id\x00alice")
+			if err := s.db.Set(ctx, key, s.encrypt(key, "existing-user-token"), time.Minute).Err(); err != nil {
+				t.Fatal(err)
+			}
+			server := httptest.NewServer(s.routes())
+			defer server.Close()
+			client := mcp.NewClient(implementation, &mcp.ClientOptions{ElicitationHandler: func(_ context.Context, r *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+				forms.Add(1)
+				return formResult(t, r.Params, tc.approve), nil
+			}})
+			session, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: server.URL + "/aliyun/mcp", HTTPClient: &http.Client{Transport: bearerTransport(s.bearer)}, DisableStandaloneSSE: true}, &mcp.ClientSessionOptions{ProtocolVersion: "2025-11-25"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer session.Close()
+			list, err := session.ListTools(ctx, nil)
+			if err != nil || len(list.Tools) != 2 || list.Tools[0].Name != "call_tool" || list.Tools[1].Name != "list_tools" {
+				t.Fatalf("unexpected tools %v, %v", list, err)
+			}
+			req.Params.Meta["feishu_user_id"] = "mallory"
+			result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: tc.tool, Arguments: tc.args, Meta: req.Params.Meta})
+			if (err == nil && result != nil && !result.IsError) != tc.success || forms.Load() != tc.forms || hits.Load() != tc.claims || calls.Load() != tc.calls {
+				t.Fatalf("forms=%d claims=%d calls=%d err=%v", forms.Load(), hits.Load(), calls.Load(), err)
+			}
+			if tc.name == "discovery" && !strings.Contains(result.Content[0].(*mcp.TextContent).Text, "Change") {
+				t.Fatal("upstream tool discovery failed")
+			}
+		})
 	}
 }

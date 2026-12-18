@@ -31,6 +31,25 @@ type oauthConfig struct {
 	http                                           *http.Client
 }
 
+// The signed object is canonical. Require the exact MCP field names before
+// decoding into invocation, since JSON struct decoding also accepts aliases
+// differing only in case. Discovery cannot carry an upstream operation.
+func validOAuthArguments(tool string, args []byte) bool {
+	if tool == "list_tools" {
+		return string(args) == "{}"
+	}
+	var fields map[string]json.RawMessage
+	if tool != "call_tool" || json.Unmarshal(args, &fields) != nil || fields["action"] == nil {
+		return false
+	}
+	for key, value := range fields {
+		if key != "action" && (key != "parameters" || string(value) == "null") {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *service) initOAuth() {
 	key, err := base64.StdEncoding.DecodeString(required("ALIYUN_SESSION_KEY"))
 	if err != nil || len(key) != 32 {

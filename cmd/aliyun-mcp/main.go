@@ -103,13 +103,27 @@ func serviceFromEnv() *service {
 	return s
 }
 
+// Only the personal OAuth backend can resolve a signed operation at runtime.
+// Shared AK deployments always require fixed, prevalidated operation scopes.
+func (s *service) managedOAuth() bool {
+	if s.mode != "oauth" || s.infra == nil || len(s.infra.Scopes) != 1 {
+		return false
+	}
+	scope := s.infra.Scopes[0]
+	return scope.Effect == "managed" && scope.Tool == "*" && scope.SkillID == "*" &&
+		scope.Resource == "*" && scope.Bindings != nil && len(scope.Bindings) == 0
+}
+
 // A scope must be usable by this deployment. Check the same catalog and
 // read-only policy at startup and again before calling the cloud.
 func (s *service) validateScopes() error {
-	if s.infra == nil {
+	if s.infra == nil || s.managedOAuth() {
 		return nil
 	}
 	for i, scope := range s.infra.Scopes {
+		if scope.Effect == "managed" {
+			return errors.New("managed policy requires personal OAuth and a single wildcard scope with empty bindings")
+		}
 		b := scope.Bindings
 		if (s.mode == "ak" && len(b) != 3) || (s.mode == "oauth" && len(b) != 1) {
 			return fmt.Errorf("MCP_CONFIRM_CONFIG scope %d has invalid operation bindings", i)
@@ -133,7 +147,7 @@ func (s *service) classifyOperation(tool string, in invocation) (bool, bool, err
 		read, safe := classifyRead(in.Product, in.Action)
 		return read, safe, nil
 	}
-	if s.infra == nil && tool == "list_tools" {
+	if tool == "list_tools" && (s.infra == nil || s.managedOAuth()) {
 		return true, true, nil
 	}
 	if tool != "call_tool" || !toolName.MatchString(in.Action) || (s.infra != nil && (in.Product != "" || in.Region != "")) {
@@ -170,7 +184,7 @@ func (s *service) routes() http.Handler {
 		}
 		add("call_api", "调用阿里云 API 查询或变更资源，写入和敏感读取需审批", "Run an Alibaba Cloud API via Aliyun CLI with shared RAM credentials. Use PascalCase action and flat API parameters. Writes and sensitive reads require approval.", props, []string{"product", "action", "region"})
 	} else {
-		if s.infra == nil {
+		if s.infra == nil || s.managedOAuth() {
 			add("list_tools", "列出已配置的阿里云官方 MCP 服务提供的工具", "List tools on the configured official Alibaba Cloud MCP server.", object{}, []string{})
 		}
 		add("call_tool", "按工具名和参数调用阿里云官方 MCP 工具", "Call a tool returned by list_tools. Set action to its exact name and parameters to its arguments.", props, []string{"action"})
@@ -236,6 +250,14 @@ func (s *service) call(ctx context.Context, req *mcp.CallToolRequest) (*mcp.Call
 		}
 		args, id = d.Arguments(), d.IdentityID()
 		caller = cardIdentity{Requester: id, Recipient: d.LocalUserID(), IdentityType: "user_id"}
+		if d.IsManaged() {
+			if !s.managedOAuth() || caller.Recipient == "" || caller.Recipient != id {
+				return nil, errors.New("personal OAuth requires a signed local user")
+			}
+			if !validOAuthArguments(p.Name, args) {
+				return nil, errors.New("invalid signed OAuth tool arguments")
+			}
+		}
 		var stop context.CancelFunc
 		ctx, stop = context.WithDeadline(ctx, d.Deadline())
 		defer stop()
@@ -259,7 +281,7 @@ func (s *service) call(ctx context.Context, req *mcp.CallToolRequest) (*mcp.Call
 	if in.Parameters == nil {
 		in.Parameters = object{}
 	}
-	if d != nil && (in.Action == "" || d.Binding("action") != in.Action ||
+	if d != nil && !d.IsManaged() && (in.Action == "" || d.Binding("action") != in.Action ||
 		s.mode == "ak" && (d.Binding("product") != in.Product || d.Binding("region") != in.Region)) {
 		return nil, errors.New("delegation must bind the cloud operation")
 	}
@@ -271,9 +293,11 @@ func (s *service) call(ctx context.Context, req *mcp.CallToolRequest) (*mcp.Call
 	if err != nil {
 		return nil, err
 	}
-	if d != nil && !d.IsWrite() && !read {
+	if d != nil && !d.IsManaged() && !d.IsWrite() && !read {
 		return nil, errors.New("write delegation required for this action")
 	}
+	// Personal calls use the same exact safe-tool allowlist as direct OAuth.
+	// An explicit legacy write grant still requires confirmation on every use.
 	confirm := !safe || (d != nil && d.IsWrite())
 	if d != nil && confirm {
 		// The generic confirmation template shows every signed parameter. Block

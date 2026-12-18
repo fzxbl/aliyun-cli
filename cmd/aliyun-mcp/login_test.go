@@ -37,6 +37,12 @@ func configureTestOAuth(t *testing.T) *miniredis.Miniredis {
 }
 
 func TestManagedOAuthLogin(t *testing.T) {
+	for _, effect := range []string{"write", "managed"} {
+		t.Run(effect, func(t *testing.T) { checkOAuthLogin(t, effect) })
+	}
+}
+
+func checkOAuthLogin(t *testing.T, effect string) {
 	for _, outcome := range []string{"authorized", "declined", "button only", "browser denial", "failed exchange", "callback before decline", "delivery failed", "canceled", "missing user_id"} {
 		t.Run(outcome, func(t *testing.T) {
 			t.Setenv("MCP_ALLOWED_USERS", "alice,ou_alice")
@@ -74,7 +80,7 @@ func TestManagedOAuthLogin(t *testing.T) {
 				user = ""
 			}
 			// Decline the separate operation approval, even after a successful login.
-			_, req, confirmations := delegatedUserRequest(t, op, op, "write", false, user, "tenant")
+			_, req, confirmations := delegatedUserRequest(t, op, op, effect, false, user, "tenant")
 			req.Params.Meta["feishu_user_id"] = "alice"
 			s, replica := serviceFromEnv(), serviceFromEnv()
 			defer s.db.Close()
@@ -180,7 +186,7 @@ func TestManagedOAuthLogin(t *testing.T) {
 					newLogin = p.Mode == "url"
 					return &mcp.ElicitResult{Action: "decline"}, nil
 				})
-				other, otherReq, hits := delegatedUserRequest(t, op, op, "write", false, "alice", "other")
+				other, otherReq, hits := delegatedUserRequest(t, op, op, effect, false, "alice", "other")
 				s.infra = other
 				result, err := s.call(confirmclient.WithSession(ctx, reject), otherReq)
 				if err != nil || !result.IsError || hits.Load() != 0 || !newLogin {
