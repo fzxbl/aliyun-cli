@@ -108,22 +108,17 @@ func (s *service) wait(ctx context.Context, token, kind string, caller cardIdent
 
 var sensitive = regexp.MustCompile("(?i)pass|secret|token|key|credential|auth|cookie|signature|userdata|script|content|command|body|policy|certificate|private|session")
 
-func displayable(k string, v any) bool {
-	switch v.(type) {
-	case string, bool, json.Number:
-		return !sensitive.MatchString(k)
-	}
-	return false
-}
-
 func summary(params object) string {
 	safe := object{}
 	for k, v := range params {
-		if displayable(k, v) {
-			safe[k] = v
-		} else {
-			safe[k] = "[隐藏]"
+		switch v.(type) {
+		case string, bool, json.Number:
+			if !sensitive.MatchString(k) {
+				safe[k] = v
+				continue
+			}
 		}
+		safe[k] = "[隐藏]"
 	}
 	b, _ := json.Marshal(safe)
 	if len(b) > 2000 {
@@ -159,7 +154,7 @@ func (s *service) feishuCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	p, _, err := decodeFeishuPayload(raw, s.encryptKey)
 	v, id := p.value(), p.operator(s.feishu.recipientType())
-	if err != nil || (s.infra != nil && v.Action != "cancel") || v.NS != "aliyun" || id == "" || len(v.Token) != 43 {
+	if err != nil || v.NS != "aliyun" || id == "" || len(v.Token) != 43 {
 		http.Error(w, "invalid callback", 403)
 		return
 	}

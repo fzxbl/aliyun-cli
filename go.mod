@@ -15,7 +15,6 @@ require (
 	github.com/aliyun/credentials-go v1.4.14
 	github.com/alyu/configparser v0.0.0-20191103060215-744e9a66e7bc
 	github.com/droundy/goopt v0.0.0-20220217183150-48d6390ad4d1
-	github.com/fzxbl/mcp-toolify v0.0.0
 	github.com/gogo/protobuf v1.3.2
 	github.com/jmespath/go-jmespath v0.4.0
 	github.com/klauspost/compress v1.17.8
@@ -76,5 +75,3 @@ require (
 replace github.com/jmespath/go-jmespath => github.com/alibabacloud-go/go-jmespath v0.4.0-aliyun.3
 
 replace github.com/aliyun/aliyun-openapi-runtime => ./aliyun-openapi-runtime
-
-replace github.com/fzxbl/mcp-toolify v0.0.0 => ./third_party/mcp-toolify

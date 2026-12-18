@@ -16,7 +16,6 @@ import (
 
 	"github.com/aliyun/aliyun-cli/v3/bundledmeta"
 	"github.com/aliyun/aliyun-cli/v3/canonicalmeta"
-	"github.com/aliyun/aliyun-cli/v3/sysconfig/throttlingretry"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -104,40 +103,22 @@ func validCLI(in invocation) bool {
 	return true
 }
 
-// Use the same PascalCase parameter lookup as --cli-input-json. Unknown flags,
-// operation selectors and request-control headers must not reach the CLI.
-func catalogParameters(in invocation) bool {
-	api, err := metadata.ReadAPI(in.Product, catalog()[in.Product].Version, in.Action)
-	if err != nil || api.Operation == nil || api.Operation.Action != in.Action {
-		return false
-	}
-	for k := range in.Parameters {
-		if strings.EqualFold(k, "product") || strings.HasPrefix(strings.ToLower(k), "x-acs-") || api.FindLegacyParameter(k) == nil {
-			return false
-		}
-	}
-	return true
-}
-
 // Some read-only operations grant access or expose secrets. Require
 // confirmation for these even if the product catalog classifies them as reads.
 var sensitiveRead = regexp.MustCompile(`(?i)secret|password|passwd|token|credential|key|certificate|signature|auth|session|cookie|login|config|connection|vpn|vnc|console|output|screen|userData|script|command|download|upload|url|content|code|log[s]?$|message|payload|record|queryresult|decrypt|object|private|manifest|template|variable|environment|invocation|kube|file|backup|ticket|proxy|terminal|sensitive`)
 var readVerb = regexp.MustCompile(`^(Describe|List|Get|Query)[A-Z]`)
 
 func safeRead(product, action string) bool {
-	_, safe := classifyRead(product, action)
-	return safe
-}
-
-// Sensitive reads require confirmation but may use an explicit read grant.
-func classifyRead(product, action string) (read, safe bool) {
 	p, ok := catalog()[product]
 	if !ok || !slices.Contains(p.APIs, action) || !readVerb.MatchString(action) {
-		return false, false
+		return false
+	}
+	if sensitiveRead.MatchString(action) {
+		return false
 	}
 	raw, err := fs.ReadFile(bundledmeta.Metadatas, "canonical/"+product+"/"+p.Version+"/"+action+".json")
 	if err != nil {
-		return false, false
+		return false
 	}
 	var meta struct {
 		Operation struct {
@@ -148,10 +129,10 @@ func classifyRead(product, action string) (read, safe bool) {
 		Responses json.RawMessage
 	}
 	if json.Unmarshal(raw, &meta) != nil || meta.Operation.Action != action || meta.Operation.Type != "read" || (meta.Operation.Kind != "get" && meta.Operation.Kind != "list") {
-		return false, false
+		return false
 	}
 	// Response field names are a second check for otherwise ordinary read verbs.
-	return true, !sensitiveRead.MatchString(action) && !credentialField.Match(meta.Responses)
+	return !credentialField.Match(meta.Responses)
 }
 
 var credentialField = regexp.MustCompile(`(?i)"[a-z0-9_]*(?:password|secret|credential|privatekey|securitytoken|accesstoken|kubeconfig|downloadurl|presignedurl|userdata|connectionstring)[a-z0-9_]*"\s*:`)
@@ -185,15 +166,9 @@ func (s *service) runCLI(parent context.Context, in invocation) (string, error) 
 	cmd.Dir = home
 	cmd.Env = []string{"HOME=" + home, "PATH=/usr/local/bin:/usr/bin:/bin", "ALIBABA_CLOUD_ACCESS_KEY_ID=" + s.ak, "ALIBABA_CLOUD_ACCESS_KEY_SECRET=" + s.sk, "ALIBABA_CLOUD_REGION_ID=" + in.Region, "ALIBABA_CLOUD_CLI_NO_UPDATE_NOTIFIER=1"}
 	var out limitedOutput
-	if s.infra != nil {
-		// The CLI separately retries throttling responses by default, even
-		// with a zero transport retry count. One claim authorizes one attempt.
-		cmd.Args = append(cmd.Args, "--retry-count", "0")
-		cmd.Env = append(cmd.Env, throttlingretry.EnvEnabled+"=false")
-	}
 	cmd.Stdout = &out
 	if err := cmd.Run(); err != nil {
-		return "", errors.New("call failed or output limit exceeded; verify the cloud operation outcome before retrying")
+		return "", errors.New("call failed or output limit exceeded; check permissions and parameters before retrying")
 	}
 	if bytes.Contains(out.buf.Bytes(), []byte(s.sk)) || bytes.Contains(out.buf.Bytes(), []byte(s.ak)) {
 		return "", errors.New("credential material blocked")
