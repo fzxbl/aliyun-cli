@@ -18,11 +18,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fzxbl/mcp-toolify/confirmclient"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/redis/go-redis/v9"
 )
 
 type service struct {
+	infra                            *confirmclient.Client
 	db                               *redis.Client
 	feishu                           *feishuClient
 	users                            map[string]bool
@@ -46,16 +48,32 @@ func required(k string) string {
 	}
 	return v
 }
-func main() {
-	s := &service{mode: required("ALIYUN_MODE"), bearer: required("ALIYUN_MCP_TOKEN"), encryptKey: required("FEISHU_CARD_ENCRYPT_KEY"),
-		users: map[string]bool{}, cli: "/usr/local/bin/aliyun", prefix: "aliyun:mcp:v1:" + required("FEISHU_APP_ID") + ":",
-		feishu: newFeishuClient(required("FEISHU_APP_ID"), required("FEISHU_APP_SECRET")),
-		db:     redis.NewClient(&redis.Options{Addr: required("REDIS_ADDR"), Username: os.Getenv("REDIS_USERNAME"), Password: required("REDIS_PASSWORD"), ContextTimeoutEnabled: true})}
-	s.feishu.identityType = strings.TrimSpace(os.Getenv("ALIYUN_FEISHU_IDENTITY_TYPE"))
-	switch s.feishu.recipientType() {
-	case "open_id", "user_id", "union_id":
-	default:
-		log.Fatal("invalid ALIYUN_FEISHU_IDENTITY_TYPE")
+
+func serviceFromEnv() *service {
+	s := &service{mode: required("ALIYUN_MODE"), bearer: required("ALIYUN_MCP_TOKEN"), users: map[string]bool{}, cli: "/usr/local/bin/aliyun"}
+	var err error
+	s.infra, err = confirmclient.FromEnv(s.bearer)
+	if err != nil {
+		log.Fatal(err)
+	}
+	// The managed AK path never needs the Feishu app, callbacks or Redis.
+	// OAuth still needs a separate, per-user sign-in step.
+	if s.infra == nil || s.mode == "oauth" {
+		s.encryptKey = required("FEISHU_CARD_ENCRYPT_KEY")
+		app := required("FEISHU_APP_ID")
+		s.prefix = "aliyun:mcp:v1:" + app + ":"
+		s.feishu = newFeishuClient(app, required("FEISHU_APP_SECRET"))
+		s.db = redis.NewClient(&redis.Options{Addr: required("REDIS_ADDR"), Username: os.Getenv("REDIS_USERNAME"), Password: required("REDIS_PASSWORD"), ContextTimeoutEnabled: true})
+		s.feishu.identityType = strings.TrimSpace(os.Getenv("ALIYUN_FEISHU_IDENTITY_TYPE"))
+		if s.infra != nil {
+			// open_id is only valid within the original entry app.
+			s.feishu.identityType = "user_id"
+		}
+		switch s.feishu.recipientType() {
+		case "open_id", "user_id", "union_id":
+		default:
+			log.Fatal("invalid ALIYUN_FEISHU_IDENTITY_TYPE")
+		}
 	}
 	for _, id := range strings.Split(required("MCP_ALLOWED_USERS"), ",") {
 		if id = strings.TrimSpace(id); id != "" {
@@ -80,6 +98,54 @@ func main() {
 	default:
 		log.Fatal("ALIYUN_MODE must be ak or oauth")
 	}
+	if err := s.validateScopes(); err != nil {
+		log.Fatal(err)
+	}
+	return s
+}
+
+// A scope must be usable by this deployment. Check the same catalog and
+// read-only policy at startup and again before calling the cloud.
+func (s *service) validateScopes() error {
+	if s.infra == nil {
+		return nil
+	}
+	for i, scope := range s.infra.Scopes {
+		b := scope.Bindings
+		if (s.mode == "ak" && len(b) != 3) || (s.mode == "oauth" && len(b) != 1) {
+			return fmt.Errorf("MCP_CONFIRM_CONFIG scope %d has invalid operation bindings", i)
+		}
+		read, _, err := s.classifyOperation(scope.Tool, invocation{Action: b["action"], Product: b["product"], Region: b["region"]})
+		if err != nil {
+			return fmt.Errorf("MCP_CONFIRM_CONFIG scope %d: %w", i, err)
+		}
+		if !read && scope.Effect != "write" {
+			return fmt.Errorf("MCP_CONFIRM_CONFIG scope %d requires write approval", i)
+		}
+	}
+	return nil
+}
+
+func (s *service) classifyOperation(tool string, in invocation) (bool, bool, error) {
+	if s.mode == "ak" {
+		if tool != "call_api" || !validCLI(in) || (s.infra != nil && !catalogParameters(in)) {
+			return false, false, errors.New("expected supported product, PascalCase action, region and flat API parameters")
+		}
+		read, safe := classifyRead(in.Product, in.Action)
+		return read, safe, nil
+	}
+	if s.infra == nil && tool == "list_tools" {
+		return true, true, nil
+	}
+	if tool != "call_tool" || !toolName.MatchString(in.Action) || (s.infra != nil && (in.Product != "" || in.Region != "")) {
+		return false, false, errors.New("invalid upstream tool")
+	}
+	read := s.oauth.reads[in.Action]
+	return read, read, nil
+}
+
+func main() {
+	s := serviceFromEnv()
 	srv := http.Server{Addr: ":8889", Handler: s.routes(), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 90 * time.Second}
 	log.Fatal(srv.ListenAndServe())
 }
@@ -95,10 +161,14 @@ func (s *service) routes() http.Handler {
 	if s.mode == "ak" {
 		props["product"] = object{"type": "string", "enum": slices.Sorted(maps.Keys(catalog()))}
 		props["region"] = object{"type": "string"}
-		add("describe_api", "按产品列出阿里云 API，或查看指定操作的参数，无需访问云资源", "List APIs for product, or describe one API by action without calling the cloud.", object{"product": props["product"], "action": props["action"]}, []string{"product"})
+		if s.infra == nil {
+			add("describe_api", "按产品列出阿里云 API，或查看指定操作的参数，无需访问云资源", "List APIs for product, or describe one API by action without calling the cloud.", object{"product": props["product"], "action": props["action"]}, []string{"product"})
+		}
 		add("call_api", "调用阿里云 API 查询或变更资源，写入和敏感读取需飞书审批", "Run an Alibaba Cloud API via Aliyun CLI with shared RAM credentials. Use PascalCase action and flat API parameters. Writes and sensitive reads require Feishu approval.", props, []string{"product", "action", "region"})
 	} else {
-		add("list_tools", "列出已配置的阿里云官方 MCP 服务提供的工具", "List tools on the configured official Alibaba Cloud MCP server.", object{}, []string{})
+		if s.infra == nil {
+			add("list_tools", "列出已配置的阿里云官方 MCP 服务提供的工具", "List tools on the configured official Alibaba Cloud MCP server.", object{}, []string{})
+		}
 		add("call_tool", "按工具名和参数调用阿里云官方 MCP 工具", "Call a tool returned by list_tools. Set action to its exact name and parameters to its arguments.", props, []string{"action"})
 	}
 	m := http.NewServeMux()
@@ -111,14 +181,16 @@ func (s *service) routes() http.Handler {
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		handler.ServeHTTP(w, r)
 	})
-	m.HandleFunc("POST /aliyun/feishu/callback", s.feishuCallback)
+	if s.feishu != nil {
+		m.HandleFunc("POST /aliyun/feishu/callback", s.feishuCallback)
+	}
 	if s.mode == "oauth" {
 		m.HandleFunc("GET /aliyun/oauth/callback", s.oauthCallback)
 	}
 	m.HandleFunc("GET /ready", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), time.Second)
 		defer cancel()
-		if s.db.Ping(ctx).Err() != nil {
+		if s.db != nil && s.db.Ping(ctx).Err() != nil {
 			http.Error(w, "unavailable", 503)
 			return
 		}
@@ -134,17 +206,31 @@ func textResult(text string) *mcp.CallToolResult {
 }
 func (s *service) call(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	p := req.Params
+	d, err := s.infra.Verify(p.Name, p.Arguments, p.Meta)
+	if err != nil {
+		return nil, err
+	}
+	args := p.Arguments
 	id, _ := p.Meta["identity_id"].(string)
 	purpose, _ := p.Meta["purpose"].(string)
+	var caller cardIdentity
+	if d != nil {
+		args, id = d.Arguments(), d.IdentityID()
+		caller = cardIdentity{Requester: id, Recipient: d.UserID(), IdentityType: "user_id"}
+		var stop context.CancelFunc
+		ctx, stop = context.WithDeadline(ctx, d.Deadline())
+		defer stop()
+	} else {
+		kind := s.feishu.recipientType()
+		recipient, _ := p.Meta["feishu_"+kind].(string)
+		caller = cardIdentity{Requester: id, Recipient: recipient, IdentityType: kind}
+	}
 	if !s.users[id] || id == "" {
 		return nil, errors.New("trusted allowlisted identity required")
 	}
-	kind := s.feishu.recipientType()
-	recipient, _ := p.Meta["feishu_"+kind].(string)
-	caller := cardIdentity{Requester: id, Recipient: recipient, IdentityType: kind}
 	var in invocation
-	if len(p.Arguments) > 0 {
-		dec := json.NewDecoder(bytes.NewReader(p.Arguments))
+	if len(args) > 0 {
+		dec := json.NewDecoder(bytes.NewReader(args))
 		dec.UseNumber()
 		dec.DisallowUnknownFields()
 		if dec.Decode(&in) != nil || dec.Decode(new(any)) != io.EOF {
@@ -154,20 +240,33 @@ func (s *service) call(ctx context.Context, req *mcp.CallToolRequest) (*mcp.Call
 	if in.Parameters == nil {
 		in.Parameters = object{}
 	}
+	if d != nil && (in.Action == "" || d.Binding("action") != in.Action ||
+		s.mode == "ak" && (d.Binding("product") != in.Product || d.Binding("region") != in.Region)) {
+		return nil, errors.New("delegation must bind the cloud operation")
+	}
+	if d == nil && s.mode == "ak" && p.Name == "describe_api" {
+		return describe(in)
+	}
 	var token string
-	if s.mode == "ak" {
-		if p.Name == "describe_api" {
-			return describe(in)
+	read, safe, err := s.classifyOperation(p.Name, in)
+	if err != nil {
+		return nil, err
+	}
+	if d != nil && !d.IsWrite() && !read {
+		return nil, errors.New("write delegation required for this action")
+	}
+	confirm := !safe || (d != nil && d.IsWrite())
+	if d != nil && confirm {
+		// The generic confirmation template shows every signed parameter. Block
+		// values that the original cloud-specific card would have masked.
+		for key, value := range in.Parameters {
+			if !displayable(key, value) {
+				return nil, errors.New("sensitive or nested parameters cannot be displayed for confirmation")
+			}
 		}
-		if p.Name != "call_api" || !validCLI(in) {
-			return nil, errors.New("expected supported product, PascalCase action, region and flat API parameters")
-		}
-	} else {
-		if p.Name != "list_tools" && (p.Name != "call_tool" || !toolName.MatchString(in.Action)) {
-			return nil, errors.New("invalid upstream tool")
-		}
+	}
+	if s.mode == "oauth" {
 		// Pin the user's token before asking for operation-specific consent.
-		var err error
 		token, err = s.accessToken(ctx, caller)
 		if err != nil {
 			return nil, err
@@ -175,19 +274,27 @@ func (s *service) call(ctx context.Context, req *mcp.CallToolRequest) (*mcp.Call
 		if p.Name == "list_tools" {
 			return s.upstream(ctx, token, in, true)
 		}
-		in.Product = "OpenAPI-MCP"
-		in.Region = "see arguments"
-	}
-	confirm := !safeRead(in.Product, in.Action)
-	if s.mode == "oauth" {
-		confirm = !s.oauth.reads[in.Action]
+		in.Product, in.Region = "OpenAPI-MCP", "see arguments"
 	}
 	log.Printf("requester=%q mode=%s operation=%s/%s region=%s confirm=%t", id, s.mode, in.Product, in.Action, in.Region, confirm)
 	if confirm {
 		if summary(in.Parameters) == "[参数过长]" {
 			return nil, errors.New("parameters too long for confirmation")
 		}
-		if err := s.confirm(ctx, caller, in, purpose); err != nil {
+		if d != nil {
+			err = d.Confirm(ctx, waitLimit)
+			log.Printf("delegated requester=%q operation_id=%q approved=%t", id, d.OperationID(), err == nil)
+			// A known refusal is a tool result. A protocol error would leave
+			// the upstream agent unable to tell whether the write ran.
+			if errors.Is(err, confirmclient.ErrDeclined) {
+				result := textResult("本人已拒绝，未执行。")
+				result.IsError = true
+				return result, nil
+			}
+		} else {
+			err = s.confirm(ctx, caller, in, purpose)
+		}
+		if err != nil {
 			return nil, err
 		}
 	}

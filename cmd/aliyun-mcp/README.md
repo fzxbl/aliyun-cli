@@ -12,7 +12,38 @@ go build -tags aliyun_cli_packed_meta -o out/aliyun-mcp ./cmd/aliyun-mcp
 
 Install both binaries in `/usr/local/bin` and run `aliyun-mcp` as a non-root user with a writable temporary directory.
 
-## Trust boundary
+## Managed A2A confirmation
+
+Run a dedicated instance for one execution Agent. Keep the bearer check on `POST /aliyun/mcp` and use a protected transport between the Agent and the sidecar. Set a fresh `ALIYUN_MCP_TOKEN` and a different `A2A_MCP_SECRET`, each at least 32 bytes. The Agent and the sidecar must agree on both. Set `MCP_ALLOWED_USERS` to the comma-separated business identities that may call this instance.
+
+Set `MCP_CONFIRM_CONFIG` to an inline JSON object. Replace the issuer, Agent ID, trusted Runtime origin, skill and resource with the values configured in Agent Manager. An example AK scope forces a confirmation on the read-only STS identity lookup so you can verify delivery without changing a resource.
+
+```json
+{
+  "issuer": "0123abcd",
+  "agent_id": "00000000-0000-4000-8000-000000000001",
+  "url": "https://ops-runtime.example.com",
+  "secret_env": "A2A_MCP_SECRET",
+  "service": "ops",
+  "scopes": [{
+    "skill_id": "aliyun.caller",
+    "resource": "aliyun/sts",
+    "tool": "call_api",
+    "effect": "write",
+    "bindings": {"product": "sts", "action": "GetCallerIdentity", "region": "cn-hangzhou"}
+  }]
+}
+```
+
+- `ALIYUN_MODE=ak` exposes `call_api` only. Supply the RAM credentials described below. Each scope must bind `product`, `action` and `region`. No Feishu credentials or Redis connection are required. The Feishu callback is disabled and `GET /ready` works without Redis.
+- `ALIYUN_MODE=oauth` exposes `call_tool` only. Bind the exact upstream tool name with `bindings.action`. The separate RAM sign-in flow still uses Redis, the configured login app and its callback. It requires the original user's signed `user_id` in the same organization as the login app. Only sign-in links and login cancellation use this app. The entry Agent handles operation consent.
+- `read` permits only catalog-classified reads in AK mode or explicit `ALIYUN_OAUTH_SAFE_TOOLS` in OAuth mode. Sensitive AK reads still require confirmation. `write` always requires confirmation. For confirmed operations the generic card shows the signed arguments, so parameters the legacy renderer would mask are rejected before dispatch.
+- Startup fails when a scope targets the wrong tool, omits a binding, or declares an operation as a read without a corresponding catalog or OAuth allowlist entry. AK mode only passes parameters recognized by the bound API metadata. The sidecar disables CLI transport and throttling retries. If a response is lost, verify the cloud operation outcome before submitting a new request.
+- Every managed request requires a verified delegation in the MCP metadata. The shared client sends the operation to the local Runtime, waits for the entry Agent to collect the user's decision, then claims that decision once before execution. Missing or invalid configuration, rejection, timeout and claim failure never trigger a legacy card. An unconfigured legacy instance rejects delegated requests.
+
+## Legacy gateway and Feishu setup
+
+Leave `MCP_CONFIRM_CONFIG` unset for legacy operation.
 
 Only a trusted gateway may call `POST /aliyun/mcp` on port 8889. Set `ALIYUN_MCP_TOKEN` to a random bearer secret of at least 32 characters. The gateway must authenticate users and replace `params._meta.identity_id` on every tool call with the business ID and `params._meta.feishu_<type>` with the same user’s verified Feishu recipient ID (`ALIYUN_FEISHU_IDENTITY_TYPE`: open_id by default, user_id or union_id). Anyone holding the bearer can impersonate an allowed requester. Use TLS or a protected network, and configure timeouts for up to five minutes per human interaction plus execution.
 
