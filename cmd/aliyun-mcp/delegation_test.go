@@ -19,13 +19,30 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// Use the same signed envelope and callback exchange as the entry runtime.
-func delegatedRequest(t *testing.T, args, bindings object, effect string, approve bool) (*confirmclient.Client, *mcp.CallToolRequest, *atomic.Int32) {
-	t.Helper()
-	return delegatedUserRequest(t, args, bindings, effect, approve, "alice", "tenant", nil)
+type testElicitor func(context.Context, *mcp.ElicitParams) (*mcp.ElicitResult, error)
+
+func (f testElicitor) Elicit(ctx context.Context, p *mcp.ElicitParams) (*mcp.ElicitResult, error) {
+	return f(ctx, p)
 }
 
-func delegatedUserRequest(t *testing.T, args, bindings object, effect string, approve bool, user, tenant string, login http.Handler) (*confirmclient.Client, *mcp.CallToolRequest, *atomic.Int32) {
+func formResult(t *testing.T, p *mcp.ElicitParams, approve bool) *mcp.ElicitResult {
+	t.Helper()
+	if p.Mode != "form" || p.URL != "" || p.RequestedSchema == nil {
+		t.Error("expected approval form")
+	}
+	if !approve {
+		return &mcp.ElicitResult{Action: "decline"}
+	}
+	return &mcp.ElicitResult{Action: "accept", Content: map[string]any{"approve": true}}
+}
+
+// Use the same signed envelope and one-time claim as the entry runtime.
+func delegatedRequest(t *testing.T, args, bindings object, effect string, approve bool) (*confirmclient.Client, *mcp.CallToolRequest, *atomic.Int32) {
+	t.Helper()
+	return delegatedUserRequest(t, args, bindings, effect, approve, "alice", "tenant")
+}
+
+func delegatedUserRequest(t *testing.T, args, bindings object, effect string, approve bool, user, tenant string) (*confirmclient.Client, *mcp.CallToolRequest, *atomic.Int32) {
 	t.Helper()
 	identity := user
 	if identity == "" {
@@ -54,31 +71,18 @@ func delegatedUserRequest(t *testing.T, args, bindings object, effect string, ap
 		if r.Header.Get("X-Confirm-Context") != envelope {
 			t.Error("lost delegation")
 		}
-		if login != nil && strings.HasPrefix(r.URL.Path, "/v1/interactions") {
-			login.ServeHTTP(w, r)
+		var binding struct{ OperationID, Digest string }
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/confirmations/op/claim" ||
+			json.NewDecoder(r.Body).Decode(&binding) != nil || binding.OperationID != "op" || binding.Digest != hash {
+			t.Errorf("unexpected claim %s %s %+v", r.Method, r.URL.Path, binding)
+			w.WriteHeader(400)
 			return
 		}
-		requests.Add(1)
-		record := object{"confirmationId": "cid", "operationId": "op", "digest": hash, "effect": "EXECUTE", "state": "CONFIRMED", "expiresAt": expires}
-		switch r.Method + " " + r.URL.Path {
-		case "POST /v1/confirmations":
-			var body struct{ Fields map[string]string }
-			if json.NewDecoder(r.Body).Decode(&body) != nil || body.Fields["arguments"] != string(raw) || body.Fields["tool"] != tool {
-				t.Error("wrong final arguments")
-			}
-			record["state"] = "PENDING"
-		case "GET /v1/confirmations/cid":
-			if !approve {
-				record["state"] = "DECLINED"
-			}
-		case "POST /v1/confirmations/cid/claim":
-			if !approve || requests.Load() != 3 {
-				w.WriteHeader(409)
-				return
-			}
-		default:
-			t.Errorf("unexpected confirmation path %q", r.URL.Path)
+		if requests.Add(1) != 1 || !approve {
+			w.WriteHeader(409)
+			return
 		}
+		record := object{"confirmationId": "cid", "operationId": "op", "digest": hash, "effect": "EXECUTE", "state": "CONFIRMED", "expiresAt": expires}
 		json.NewEncoder(w).Encode(record)
 	}))
 	t.Cleanup(endpoint.Close)
@@ -99,13 +103,13 @@ func TestDelegatedAK(t *testing.T) {
 	for _, tc := range []struct {
 		name, action, effect string
 		approve, execute     bool
-		exchanges            int32
+		forms, claims        int32
 	}{
-		{"normal read", "DescribeInstances", "read", false, true, 0},
-		{"forced approval", "DescribeInstances", "write", true, true, 3},
-		{"sensitive read", "DescribeInstanceVncUrl", "read", false, false, 2},
-		{"denied", "DeleteInstance", "write", false, false, 2},
-		{"confirmed", "DeleteInstance", "write", true, true, 3},
+		{"normal read", "DescribeInstances", "read", false, true, 0, 0},
+		{"forced approval", "DescribeInstances", "write", true, true, 1, 1},
+		{"sensitive read", "DescribeInstanceVncUrl", "read", false, false, 1, 0},
+		{"denied", "DeleteInstance", "write", false, false, 1, 0},
+		{"confirmed", "DeleteInstance", "write", true, true, 1, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			params := object{"InstanceId": "i-test"}
@@ -147,23 +151,46 @@ echo ok
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			client := mcp.NewClient(implementation, nil)
-			sess, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: server.URL + "/aliyun/mcp", HTTPClient: &http.Client{Transport: bearerTransport(s.bearer)}, DisableStandaloneSSE: true}, nil)
-			if err != nil {
-				t.Fatal(err)
+			connect := func(opts *mcp.ClientOptions) *mcp.ClientSession {
+				t.Helper()
+				client := mcp.NewClient(implementation, opts)
+				sess, err := client.Connect(ctx, &mcp.StreamableClientTransport{
+					Endpoint: server.URL + "/aliyun/mcp", HTTPClient: &http.Client{Transport: bearerTransport(s.bearer)},
+					DisableStandaloneSSE: true,
+				}, &mcp.ClientSessionOptions{ProtocolVersion: "2025-11-25"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return sess
 			}
+			paramsCall := &mcp.CallToolParams{Name: req.Params.Name, Arguments: args, Meta: req.Params.Meta}
+			if tc.name == "confirmed" {
+				unsupported := connect(nil)
+				result, err := unsupported.CallTool(ctx, paramsCall)
+				unsupported.Close()
+				if (err == nil && !result.IsError) || hits.Load() != 0 {
+					t.Fatal("missing elicitation capability did not block a write")
+				}
+			}
+			var forms atomic.Int32
+			sess := connect(&mcp.ClientOptions{
+				ElicitationHandler: func(_ context.Context, r *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+					forms.Add(1)
+					return formResult(t, r.Params, tc.approve), nil
+				},
+			})
 			defer sess.Close()
 			call := func() bool {
-				result, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: req.Params.Name, Arguments: args, Meta: req.Params.Meta})
+				result, err := sess.CallTool(ctx, paramsCall)
 				if !tc.execute && (err != nil || !result.IsError || len(result.Content) != 1 || result.Content[0].(*mcp.TextContent).Text != "本人已拒绝，未执行。") {
 					t.Fatalf("decline must be a definitive tool result: %+v, %v", result, err)
 				}
 				return err == nil && !result.IsError
 			}
-			if call() != tc.execute || hits.Load() != tc.exchanges {
-				t.Fatalf("unexpected decision, %d exchanges", hits.Load())
+			if call() != tc.execute || hits.Load() != tc.claims || forms.Load() != tc.forms {
+				t.Fatalf("unexpected decision, %d forms and %d claims", forms.Load(), hits.Load())
 			}
-			if tc.execute && tc.exchanges > 0 && call() {
+			if tc.execute && tc.claims > 0 && call() {
 				t.Error("claim replay succeeded")
 			}
 			result, _ := os.ReadFile(s.cli + ".calls")
@@ -272,8 +299,11 @@ func TestDelegatedOAuth(t *testing.T) {
 		s.infra = client
 		// Never trust a client-supplied recipient when selecting the signed user's session.
 		req.Params.Meta["feishu_user_id"] = "other"
-		result, err := s.call(ctx, req)
-		if (err == nil && result != nil && !result.IsError) != approve || len(sent) != 0 || hits.Load() != 2+executed.Load() || (executed.Load() == 1) != approve {
+		session := testElicitor(func(_ context.Context, p *mcp.ElicitParams) (*mcp.ElicitResult, error) {
+			return formResult(t, p, approve), nil
+		})
+		result, err := s.call(confirmclient.WithSession(ctx, session), req)
+		if (err == nil && result != nil && !result.IsError) != approve || len(sent) != 0 || hits.Load() != executed.Load() || (executed.Load() == 1) != approve {
 			t.Fatalf("unexpected OAuth dispatch (exchanges=%d, executions=%d, err=%v)", hits.Load(), executed.Load(), err)
 		}
 	}

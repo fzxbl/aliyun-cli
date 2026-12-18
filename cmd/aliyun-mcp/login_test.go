@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +13,7 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/fzxbl/mcp-toolify/confirmclient"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -37,66 +37,36 @@ func configureTestOAuth(t *testing.T) *miniredis.Miniredis {
 }
 
 func TestManagedOAuthLogin(t *testing.T) {
-	for _, outcome := range []string{"authorized", "declined", "button only", "browser denial", "failed exchange", "late refusal", "lost finish", "canceled", "missing user_id"} {
+	for _, outcome := range []string{"authorized", "declined", "button only", "browser denial", "failed exchange", "callback before decline", "delivery failed", "canceled", "missing user_id"} {
 		t.Run(outcome, func(t *testing.T) {
 			t.Setenv("MCP_ALLOWED_USERS", "alice,ou_alice")
 			db := configureTestOAuth(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			type loginCard struct {
-				ID, Kind, Provider, URL string
-				ExpiresAt               time.Time
-			}
-			created := make(chan loginCard, 1)
-			var completed, canceled, exchanged atomic.Int32
-			entry := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				id := strings.TrimPrefix(r.URL.Path, "/v1/interactions/")
-				state := "PENDING"
-				switch {
-				case r.Method == "POST" && r.URL.Path == "/v1/interactions":
-					var card loginCard
-					if json.NewDecoder(r.Body).Decode(&card) != nil || card.Kind != "login" || card.Provider != "aliyun" || card.ID == "" || !card.ExpiresAt.After(time.Now()) {
-						t.Error("invalid managed login request")
-					}
-					id = card.ID
-					created <- card
-				case r.Method == "GET" && r.URL.Query().Get("waitSeconds") == "25":
-					switch outcome {
-					case "declined":
-						state = "DECLINED"
-					case "button only":
-						state = "APPROVED"
-					default:
-						if outcome == "canceled" {
-							cancel()
-						}
-						<-r.Context().Done()
-						return
-					}
-				case r.Method == "POST" && strings.HasSuffix(id, "/finish"):
-					id = strings.TrimSuffix(id, "/finish")
-					var body struct{ Success *bool }
-					if json.NewDecoder(r.Body).Decode(&body) != nil || body.Success == nil {
-						t.Error("missing login outcome")
-						return
-					}
-					state = "CANCELED"
-					if *body.Success {
-						completed.Add(1)
-						state = "COMPLETED"
-						if outcome == "late refusal" {
-							state = "DECLINED"
-						} else if outcome == "lost finish" {
-							w.WriteHeader(503)
-							return
-						}
-					} else {
-						canceled.Add(1)
-					}
-				default:
-					t.Error("unexpected login interaction")
+			created := make(chan string, 1)
+			respond := make(chan struct{})
+			var forms, exchanged atomic.Int32
+			session := testElicitor(func(ctx context.Context, p *mcp.ElicitParams) (*mcp.ElicitResult, error) {
+				if p.Mode == "form" {
+					forms.Add(1)
+					return formResult(t, p, false), nil
 				}
-				json.NewEncoder(w).Encode(object{"id": id, "state": state})
+				if p.Mode != "url" || p.ElicitationID == "" || p.RequestedSchema != nil {
+					t.Error("invalid managed login request")
+				}
+				created <- p.URL
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-respond:
+				}
+				switch outcome {
+				case "declined", "callback before decline":
+					return &mcp.ElicitResult{Action: "decline"}, nil
+				case "delivery failed":
+					return nil, fmt.Errorf("could not deliver %s", p.URL)
+				}
+				return &mcp.ElicitResult{Action: "accept"}, nil
 			})
 			op := object{"action": "Change"}
 			user := "alice"
@@ -104,7 +74,7 @@ func TestManagedOAuthLogin(t *testing.T) {
 				user = ""
 			}
 			// Decline the separate operation approval, even after a successful login.
-			_, req, confirmations := delegatedUserRequest(t, op, op, "write", false, user, "tenant", entry)
+			_, req, confirmations := delegatedUserRequest(t, op, op, "write", false, user, "tenant")
 			req.Params.Meta["feishu_user_id"] = "alice"
 			s, replica := serviceFromEnv(), serviceFromEnv()
 			defer s.db.Close()
@@ -135,7 +105,7 @@ func TestManagedOAuthLogin(t *testing.T) {
 			}
 			done := make(chan callResult, 1)
 			go func() {
-				result, err := s.call(ctx, req)
+				result, err := s.call(confirmclient.WithSession(ctx, session), req)
 				done <- callResult{result, err}
 			}()
 			if outcome == "missing user_id" {
@@ -144,13 +114,13 @@ func TestManagedOAuthLogin(t *testing.T) {
 				}
 				return
 			}
-			var card loginCard
+			var link string
 			select {
-			case card = <-created:
+			case link = <-created:
 			case <-ctx.Done():
 				t.Fatal("no login card")
 			}
-			u, err := url.Parse(card.URL)
+			u, err := url.Parse(link)
 			if err != nil || u.Scheme != "https" || u.Host != "signin.aliyun.com" || u.Path != "/oauth2/v1/auth" || u.Query().Get("code_challenge_method") != "S256" {
 				t.Fatal("unexpected login URL")
 			}
@@ -161,7 +131,7 @@ func TestManagedOAuthLogin(t *testing.T) {
 				return w.Code
 			}
 			switch outcome {
-			case "declined", "button only", "canceled":
+			case "declined", "button only", "canceled", "delivery failed":
 			case "browser denial":
 				if callback("error=access_denied") != 200 {
 					t.Fatal("browser refusal failed")
@@ -171,16 +141,33 @@ func TestManagedOAuthLogin(t *testing.T) {
 					t.Fatal("OAuth callback must be single-use")
 				}
 			}
+			// A browser callback may arrive on another replica before the URL
+			// elicitation returns. Neither event alone permits token exchange.
+			if exchanged.Load() != 0 {
+				t.Fatal("browser callback alone triggered exchange")
+			}
+			if outcome == "canceled" {
+				cancel()
+			}
+			close(respond)
+			if outcome == "button only" {
+				select {
+				case <-done:
+					t.Fatal("URL acceptance alone must wait for a browser callback")
+				case <-time.After(450 * time.Millisecond):
+					cancel()
+				}
+			}
 			res := <-done
 			if callback("code=late") == 200 || strings.Contains(fmt.Sprint(res.err, res.result), "signin.aliyun.com") {
 				t.Fatal("login link leaked or late callback accepted")
 			}
 			declined := res.err == nil && res.result != nil && res.result.IsError
-			if declined != (outcome == "authorized" || outcome == "declined" || outcome == "late refusal") || (!declined && res.err == nil) {
+			if declined != (outcome == "authorized" || outcome == "declined" || outcome == "callback before decline") || (!declined && res.err == nil) {
 				t.Fatal("unexpected login decision")
 			}
 			if outcome == "authorized" {
-				if exchanged.Load() != 1 || completed.Load() != 1 || canceled.Load() != 0 || confirmations.Load() != 2 || len(db.Keys()) != 1 {
+				if exchanged.Load() != 1 || forms.Load() != 1 || confirmations.Load() != 0 || len(db.Keys()) != 1 {
 					t.Fatal("login must precede separate operation consent")
 				}
 				key := db.Keys()[0]
@@ -188,25 +175,24 @@ func TestManagedOAuthLogin(t *testing.T) {
 					t.Fatal("insecure session cache")
 				}
 				// The same user_id in another tenant must not reuse this grant.
-				var newLogin atomic.Int32
-				reject := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					newLogin.Add(1)
-					w.WriteHeader(403)
+				newLogin := false
+				reject := testElicitor(func(_ context.Context, p *mcp.ElicitParams) (*mcp.ElicitResult, error) {
+					newLogin = p.Mode == "url"
+					return &mcp.ElicitResult{Action: "decline"}, nil
 				})
-				other, otherReq, hits := delegatedUserRequest(t, op, op, "write", false, "alice", "other", reject)
+				other, otherReq, hits := delegatedUserRequest(t, op, op, "write", false, "alice", "other")
 				s.infra = other
-				if _, err := s.call(ctx, otherReq); err == nil || hits.Load() != 0 || newLogin.Load() == 0 {
+				result, err := s.call(confirmclient.WithSession(ctx, reject), otherReq)
+				if err != nil || !result.IsError || hits.Load() != 0 || !newLogin {
 					t.Fatal("tenant cache isolation failed")
 				}
 				return
 			}
-			if len(db.Keys()) != 0 || confirmations.Load() != 0 {
+			if len(db.Keys()) != 0 || confirmations.Load() != 0 || forms.Load() != 0 {
 				t.Fatal("unverified grant cached or forwarded")
 			}
-			if (exchanged.Load() > 0) != (outcome == "failed exchange" || outcome == "late refusal" || outcome == "lost finish") ||
-				(completed.Load() > 0) != (outcome == "late refusal" || outcome == "lost finish") ||
-				(canceled.Load() > 0) != (outcome != "declined" && outcome != "late refusal") {
-				t.Fatalf("exchange=%d complete=%d cancel=%d", exchanged.Load(), completed.Load(), canceled.Load())
+			if (exchanged.Load() > 0) != (outcome == "failed exchange") {
+				t.Fatalf("unexpected token exchanges %d", exchanged.Load())
 			}
 		})
 	}

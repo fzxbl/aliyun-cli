@@ -152,7 +152,12 @@ func main() {
 var implementation = &mcp.Implementation{Name: "aliyun-cli", Version: "1.0.0"}
 
 func (s *service) routes() http.Handler {
-	srv := mcp.NewServer(implementation, nil)
+	opts := &mcp.ServerOptions{}
+	if s.infra != nil {
+		// 2025-11-25 supports server-initiated URL and form elicitation.
+		opts.SupportedProtocolVersions = []string{"2025-11-25"}
+	}
+	srv := mcp.NewServer(implementation, opts)
 	props := object{"action": object{"type": "string"}, "parameters": object{"type": "object"}}
 	add := func(name, title, desc string, properties object, required []string) {
 		srv.AddTool(&mcp.Tool{Name: name, Title: title, Description: desc, InputSchema: object{"type": "object", "properties": properties, "required": required, "additionalProperties": false}}, s.call)
@@ -163,7 +168,7 @@ func (s *service) routes() http.Handler {
 		if s.infra == nil {
 			add("describe_api", "按产品列出阿里云 API，或查看指定操作的参数，无需访问云资源", "List APIs for product, or describe one API by action without calling the cloud.", object{"product": props["product"], "action": props["action"]}, []string{"product"})
 		}
-		add("call_api", "调用阿里云 API 查询或变更资源，写入和敏感读取需飞书审批", "Run an Alibaba Cloud API via Aliyun CLI with shared RAM credentials. Use PascalCase action and flat API parameters. Writes and sensitive reads require Feishu approval.", props, []string{"product", "action", "region"})
+		add("call_api", "调用阿里云 API 查询或变更资源，写入和敏感读取需审批", "Run an Alibaba Cloud API via Aliyun CLI with shared RAM credentials. Use PascalCase action and flat API parameters. Writes and sensitive reads require approval.", props, []string{"product", "action", "region"})
 	} else {
 		if s.infra == nil {
 			add("list_tools", "列出已配置的阿里云官方 MCP 服务提供的工具", "List tools on the configured official Alibaba Cloud MCP server.", object{}, []string{})
@@ -171,9 +176,14 @@ func (s *service) routes() http.Handler {
 		add("call_tool", "按工具名和参数调用阿里云官方 MCP 工具", "Call a tool returned by list_tools. Set action to its exact name and parameters to its arguments.", props, []string{"action"})
 	}
 	m := http.NewServeMux()
-	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
+	var handler http.Handler
+	if s.infra != nil {
+		handler = confirmclient.ManagedHTTP(srv, s.bearer)
+	} else {
+		handler = mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
+	}
 	m.HandleFunc("/aliyun/mcp", func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Origin") != "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+s.bearer)) != 1 {
+		if r.Header.Get("Origin") != "" || (s.infra == nil && subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+s.bearer)) != 1) {
 			http.Error(w, "unauthorized", 401)
 			return
 		}
@@ -221,6 +231,9 @@ func (s *service) call(ctx context.Context, req *mcp.CallToolRequest) (*mcp.Call
 	purpose, _ := p.Meta["purpose"].(string)
 	var caller cardIdentity
 	if d != nil {
+		if req.Session != nil {
+			ctx = confirmclient.WithSession(ctx, req.Session)
+		}
 		args, id = d.Arguments(), d.IdentityID()
 		caller = cardIdentity{Requester: id, Recipient: d.LocalUserID(), IdentityType: "user_id"}
 		var stop context.CancelFunc
