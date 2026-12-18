@@ -55,7 +55,11 @@ type cardIdentity struct {
 }
 
 func (s *service) validCaller(c cardIdentity) bool {
-	return s.users[c.Requester] && c.Requester != "" && c.IdentityType == s.feishu.recipientType() && c.Recipient != "" && strings.TrimSpace(c.Recipient) == c.Recipient
+	kind := "user_id"
+	if s.infra == nil {
+		kind = s.feishu.recipientType()
+	}
+	return s.users[c.Requester] && c.Requester != "" && c.IdentityType == kind && c.Recipient != "" && strings.TrimSpace(c.Recipient) == c.Recipient
 }
 
 // Store the complete binding server-side. Callback data never supplies the business principal.
@@ -66,7 +70,15 @@ func (s *service) pendingCaller(owner, kind string) (c cardIdentity, ok bool) {
 	return c, s.validCaller(c)
 }
 
-func (s *service) wait(ctx context.Context, token, kind string, caller cardIdentity, msg object) (string, error) {
+func (s *service) sendCard(ctx context.Context, caller cardIdentity, msg object) error {
+	if err := s.feishu.sendMessage(ctx, caller.Recipient, "interactive", msg); err != nil {
+		return errors.New("cannot deliver Feishu card")
+	}
+	return nil
+}
+
+// Register the nonce before delivery so even an immediate browser redirect can find it.
+func (s *service) wait(ctx context.Context, token, kind string, caller cardIdentity, deliver func() error) (string, error) {
 	if !s.validCaller(caller) {
 		return "", errors.New("trusted Feishu recipient required")
 	}
@@ -85,8 +97,8 @@ func (s *service) wait(ctx context.Context, token, kind string, caller cardIdent
 		defer cancel()
 		s.db.Del(c, key)
 	}()
-	if err := s.feishu.sendMessage(ctx, caller.Recipient, "interactive", msg); err != nil {
-		return "", errors.New("cannot deliver Feishu card")
+	if err := deliver(); err != nil {
+		return "", err
 	}
 	tick := time.NewTicker(350 * time.Millisecond)
 	defer tick.Stop()
@@ -140,7 +152,7 @@ func (s *service) confirm(ctx context.Context, caller cardIdentity, in invocatio
 	}
 	body := fmt.Sprintf("身份模式 %s · 发起人 %s\n操作 %s / %s\n地域 %s\n参数 %s\n调用目的（模型提供）%s\n仅同意本次操作，5 分钟内有效。", s.mode, caller.Requester, in.Product, in.Action, in.Region, summary(in.Parameters), purpose)
 	msg := card("阿里云操作确认", body, decisionButton(token, "approve", "同意", "primary"), decisionButton(token, "reject", "拒绝", "danger"))
-	v, err := s.wait(ctx, token, "C", caller, msg)
+	v, err := s.wait(ctx, token, "C", caller, func() error { return s.sendCard(ctx, caller, msg) })
 	if err != nil {
 		return err
 	}
@@ -159,7 +171,7 @@ func (s *service) feishuCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	p, _, err := decodeFeishuPayload(raw, s.encryptKey)
 	v, id := p.value(), p.operator(s.feishu.recipientType())
-	if err != nil || (s.infra != nil && v.Action != "cancel") || v.NS != "aliyun" || id == "" || len(v.Token) != 43 {
+	if err != nil || v.NS != "aliyun" || id == "" || len(v.Token) != 43 {
 		http.Error(w, "invalid callback", 403)
 		return
 	}

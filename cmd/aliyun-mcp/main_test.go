@@ -203,7 +203,7 @@ func TestOAuth(t *testing.T) {
 	b.mode = "oauth"
 	b.oauth = s.oauth
 	done := make(chan string, 1)
-	go func() { v, _ := s.accessToken(ctx, cardIdentity{"alice", "ou_alice", "open_id"}); done <- v }()
+	go func() { v, _ := s.accessToken(ctx, cardIdentity{"alice", "ou_alice", "open_id"}, nil); done <- v }()
 	login, _ := url.Parse(receive(t, ch).Elements[1].Actions[0].URL)
 	q := login.Query()
 	if q.Get("scope") != "/acs/mcp-server" || q.Get("code_challenge_method") != "S256" {
@@ -222,7 +222,7 @@ func TestOAuth(t *testing.T) {
 	if <-done != "private-token" {
 		t.Fatal("exchange failed")
 	}
-	if v, err := b.accessToken(ctx, cardIdentity{"alice", "ou_alice", "open_id"}); err != nil || v != "private-token" {
+	if v, err := b.accessToken(ctx, cardIdentity{"alice", "ou_alice", "open_id"}, nil); err != nil || v != "private-token" {
 		t.Fatal("cross-replica cache")
 	}
 	for _, k := range db.Keys() {
@@ -234,11 +234,11 @@ func TestOAuth(t *testing.T) {
 			db.Set("session:"+digest("app\x00\x00bob\x00open_id\x00ou_bob"), v)
 		}
 	}
-	if _, err := s.accessToken(ctx, cardIdentity{"bob", "ou_bob", "open_id"}); err == nil {
+	if _, err := s.accessToken(ctx, cardIdentity{"bob", "ou_bob", "open_id"}, nil); err == nil {
 		t.Fatal("copied grant accepted")
 	}
 	db.FastForward(61 * time.Second)
-	go func() { v, _ := s.accessToken(ctx, cardIdentity{"alice", "ou_alice", "open_id"}); done <- v }()
+	go func() { v, _ := s.accessToken(ctx, cardIdentity{"alice", "ou_alice", "open_id"}, nil); done <- v }()
 	msg := receive(t, ch)
 	click(t, b, "ou_alice", msg.Elements[1].Actions[1].Value)
 	if <-done != "" {

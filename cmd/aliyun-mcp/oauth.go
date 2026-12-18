@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fzxbl/mcp-toolify/confirmclient"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/redis/go-redis/v9"
 )
@@ -110,11 +111,43 @@ func (s *service) oauthCallback(w http.ResponseWriter, r *http.Request) {
 
 var unlock = redis.NewScript(`if redis.call('GET',KEYS[1]) == ARGV[1] then return redis.call('DEL',KEYS[1]) end return 0`)
 
-func (s *service) accessToken(parent context.Context, caller cardIdentity) (string, error) {
-	if !s.validCaller(caller) {
+// Only the browser redirect can supply an authorization code. A decision
+// from the entry Agent may stop the wait, never authorize a cloud request.
+func (s *service) awaitCode(ctx context.Context, caller cardIdentity, d *confirmclient.Delegation, state, loginURL string) (string, *confirmclient.Login, error) {
+	ctx, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	var login *confirmclient.Login
+	result, err := s.wait(ctx, state, "L", caller, func() error {
+		if d == nil {
+			msg := card("阿里云 RAM 授权", "仅在本人发起时登录，请勿转发。授权官方 MCP 服务后自动继续原调用。5 分钟内有效。",
+				object{"tag": "button", "type": "primary", "text": plain("前往阿里云授权"), "url": loginURL}, decisionButton(state, "cancel", "拒绝授权", "danger"))
+			return s.sendCard(ctx, caller, msg)
+		}
+		var err error
+		login, err = d.BeginLogin(ctx, "aliyun", loginURL)
+		if err != nil {
+			return errors.New("cannot deliver RAM authorization")
+		}
+		go func() { stop(login.Wait(ctx)) }()
+		return nil
+	})
+	if cause := context.Cause(ctx); cause != nil {
+		if errors.Is(cause, confirmclient.ErrDeclined) {
+			return "", login, confirmclient.ErrDeclined
+		}
+		return "", login, errors.New("authorization timed out or canceled")
+	}
+	return result, login, err
+}
+
+func (s *service) accessToken(parent context.Context, caller cardIdentity, d *confirmclient.Delegation) (string, error) {
+	if (s.infra == nil) != (d == nil) || !s.validCaller(caller) {
 		return "", errors.New("trusted Feishu recipient required")
 	}
 	id := caller.Requester + "\x00" + caller.IdentityType + "\x00" + caller.Recipient
+	if d != nil {
+		id = d.TenantKey() + "\x00" + id
+	}
 	ctx, cancel := context.WithTimeout(parent, waitLimit)
 	defer cancel()
 	c := s.oauth
@@ -140,9 +173,17 @@ func (s *service) accessToken(parent context.Context, caller cardIdentity) (stri
 		return "", errors.New("session store unavailable")
 	}
 	q := url.Values{"client_id": {c.clientID}, "redirect_uri": {c.redirect}, "response_type": {"code"}, "scope": {"/acs/mcp-server"}, "state": {state}, "code_challenge": {digest(verifier)}, "code_challenge_method": {"S256"}}
-	msg := card("阿里云 RAM 授权", "仅在本人发起时登录，请勿转发。授权官方 MCP 服务后自动继续原调用。5 分钟内有效。",
-		object{"tag": "button", "type": "primary", "text": plain("前往阿里云授权"), "url": "https://signin.aliyun.com/oauth2/v1/auth?" + q.Encode()}, decisionButton(state, "cancel", "拒绝授权", "danger"))
-	result, err := s.wait(ctx, state, "L", caller, msg)
+	result, login, err := s.awaitCode(ctx, caller, d, state, "https://signin.aliyun.com/oauth2/v1/auth?"+q.Encode())
+	if errors.Is(err, confirmclient.ErrDeclined) {
+		return "", err
+	}
+	defer func() {
+		if login != nil {
+			cleanup, stop := context.WithTimeout(context.Background(), 2*time.Second)
+			defer stop()
+			_ = login.Finish(cleanup, false)
+		}
+	}()
 	if err != nil {
 		return "", err
 	}
@@ -173,6 +214,16 @@ func (s *service) accessToken(parent context.Context, caller cardIdentity) (stri
 	}
 	if resp.StatusCode != 200 || json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&grant) != nil || grant.Token == "" || grant.TTL <= 60 || grant.TTL > 31536000 {
 		return "", errors.New("RAM authorization failed")
+	}
+	if login != nil {
+		// A refusal may have won while the token endpoint was responding.
+		err = login.Finish(ctx, true)
+		if err == nil || errors.Is(err, confirmclient.ErrDeclined) {
+			login = nil
+		}
+		if err != nil {
+			return "", err
+		}
 	}
 	if err := s.db.Set(ctx, key, s.encrypt(key, grant.Token), time.Duration(grant.TTL-60)*time.Second).Err(); err != nil {
 		return "", errors.New("cannot store RAM session")

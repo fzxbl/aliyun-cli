@@ -22,6 +22,15 @@ import (
 // Use the same signed envelope and callback exchange as the entry runtime.
 func delegatedRequest(t *testing.T, args, bindings object, effect string, approve bool) (*confirmclient.Client, *mcp.CallToolRequest, *atomic.Int32) {
 	t.Helper()
+	return delegatedUserRequest(t, args, bindings, effect, approve, "alice", "tenant", nil)
+}
+
+func delegatedUserRequest(t *testing.T, args, bindings object, effect string, approve bool, user, tenant string, login http.Handler) (*confirmclient.Client, *mcp.CallToolRequest, *atomic.Int32) {
+	t.Helper()
+	identity := user
+	if identity == "" {
+		identity = "ou_alice"
+	}
 	tool := "call_api"
 	if args["product"] == nil {
 		tool = "call_tool"
@@ -32,8 +41,8 @@ func delegatedRequest(t *testing.T, args, bindings object, effect string, approv
 	expires := time.Now().Add(2 * time.Minute).Truncate(time.Second)
 	claims, _ := json.Marshal(object{
 		"iss": "1234abcd", "aud": "confirm", "agentId": "cloud", "entryAgentId": "entry", "rootTaskId": "root",
-		"appId": "cli_entry", "operationId": "op", "taskId": "op", "identityId": "alice", "tenantKey": "tenant",
-		"senderTenantKey": "tenant", "openId": "ou_alice", "userId": "alice", "tool": tool, "service": "ops",
+		"appId": "cli_entry", "operationId": "op", "taskId": "op", "identityId": identity, "tenantKey": tenant,
+		"senderTenantKey": tenant, "openId": "ou_alice", "userId": user, "tool": tool, "service": "ops",
 		"resource": "test", "skillId": "cloud.call", "effect": effect, "argsDigest": hash, "exp": expires.Unix(),
 	})
 	payload := base64.RawURLEncoding.EncodeToString(claims)
@@ -44,6 +53,10 @@ func delegatedRequest(t *testing.T, args, bindings object, effect string, approv
 	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-Confirm-Context") != envelope {
 			t.Error("lost delegation")
+		}
+		if login != nil && strings.HasPrefix(r.URL.Path, "/v1/interactions") {
+			login.ServeHTTP(w, r)
+			return
 		}
 		requests.Add(1)
 		record := object{"confirmationId": "cid", "operationId": "op", "digest": hash, "effect": "EXECUTE", "state": "CONFIRMED", "expiresAt": expires}
@@ -78,7 +91,7 @@ func delegatedRequest(t *testing.T, args, bindings object, effect string, approv
 	if err != nil || client == nil {
 		t.Fatal("invalid client", err)
 	}
-	meta := mcp.Meta{"identity_id": "alice", "feishu_open_id": "ou_alice", "yes": true, "infra.example.com/confirm": object{"context": envelope}}
+	meta := mcp.Meta{"identity_id": identity, "feishu_open_id": "ou_alice", "yes": true, "infra.example.com/confirm": object{"context": envelope}}
 	return client, &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: tool, Meta: meta, Arguments: raw}}, &requests
 }
 
@@ -228,7 +241,7 @@ func TestManagedScopeValidation(t *testing.T) {
 func TestDelegatedOAuth(t *testing.T) {
 	s, _, sent, _ := fixture(t)
 	s.mode = "oauth"
-	s.feishu.identityType = "user_id"
+	s.feishu = nil
 	target := mcp.NewServer(implementation, nil)
 	var executed atomic.Int32
 	target.AddTool(&mcp.Tool{Name: "Change", InputSchema: object{"type": "object"}}, func(ctx context.Context, r *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -249,7 +262,7 @@ func TestDelegatedOAuth(t *testing.T) {
 	s.oauth = &oauthConfig{clientID: "app", upstream: upstream.URL}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	key := "session:" + digest("app\x00"+s.oauth.upstream+"\x00alice\x00user_id\x00alice")
+	key := "session:" + digest("app\x00"+s.oauth.upstream+"\x00tenant\x00alice\x00user_id\x00alice")
 	if err := s.db.Set(ctx, key, s.encrypt(key, "existing-user-token"), time.Minute).Err(); err != nil {
 		t.Fatal(err)
 	}

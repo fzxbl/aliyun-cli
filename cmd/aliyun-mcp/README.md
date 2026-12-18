@@ -12,7 +12,7 @@ go build -tags aliyun_cli_packed_meta -o out/aliyun-mcp ./cmd/aliyun-mcp
 
 Install both binaries in `/usr/local/bin` and run `aliyun-mcp` as a non-root user with a writable temporary directory.
 
-## Managed A2A confirmation
+## Managed A2A interactions
 
 Run a dedicated instance for one execution Agent. Keep the bearer check on `POST /aliyun/mcp` and use a protected transport between the Agent and the sidecar. Set a fresh `ALIYUN_MCP_TOKEN` and a different `A2A_MCP_SECRET`, each at least 32 bytes. The Agent and the sidecar must agree on both. Set `MCP_ALLOWED_USERS` to the comma-separated business identities that may call this instance.
 
@@ -36,10 +36,14 @@ Set `MCP_CONFIRM_CONFIG` to an inline JSON object. Replace the issuer, Agent ID,
 ```
 
 - `ALIYUN_MODE=ak` exposes `call_api` only. Supply the RAM credentials described below. Each scope must bind `product`, `action` and `region`. No Feishu credentials or Redis connection are required. The Feishu callback is disabled and `GET /ready` works without Redis.
-- `ALIYUN_MODE=oauth` exposes `call_tool` only. Bind the exact upstream tool name with `bindings.action`. The separate RAM sign-in flow still uses Redis, the configured login app and its callback. It requires the original user's signed `user_id` in the same organization as the login app. Only sign-in links and login cancellation use this app. The entry Agent handles operation consent.
+- `ALIYUN_MODE=oauth` exposes `call_tool` only. Bind the exact upstream tool name with `bindings.action`. Require the original user's signed Feishu `user_id`. Set `REDIS_ADDR`, `REDIS_PASSWORD`, optional `REDIS_USERNAME` and the RAM OAuth settings below. Route `GET /aliyun/oauth/callback` to a replica of this service. Leave the Feishu credentials unset. The Feishu callback is disabled.
 - `read` permits only catalog-classified reads in AK mode or explicit `ALIYUN_OAUTH_SAFE_TOOLS` in OAuth mode. Sensitive AK reads still require confirmation. `write` always requires confirmation. For confirmed operations the generic card shows the signed arguments, so parameters the legacy renderer would mask are rejected before dispatch.
 - Startup fails when a scope targets the wrong tool, omits a binding, or declares an operation as a read without a corresponding catalog or OAuth allowlist entry. AK mode only passes parameters recognized by the bound API metadata. The sidecar disables CLI transport and throttling retries. If a response is lost, verify the cloud operation outcome before submitting a new request.
 - Every managed request requires a verified delegation in the MCP metadata. The shared client sends the operation to the local Runtime, waits for the entry Agent to collect the user's decision, then claims that decision once before execution. Missing or invalid configuration, rejection, timeout and claim failure never trigger a legacy card. An unconfigured legacy instance rejects delegated requests.
+
+The application where the user started the conversation sends the private sign-in link and any subsequent operation confirmation. The link bypasses the model. Keep it out of HTTP body logs. The user opens the link and completes RAM authorization in the browser. The sidecar waits for the single-use OAuth callback and verifies the PKCE exchange. Only after the entry Agent accepts completion can it cache or use the grant. A refusal, expiry or failed exchange stops the call. Login alone never approves an operation.
+
+Managed Redis keys are separate from legacy keys and scoped to issuer, execution Agent and service. Replicas must share Redis and `ALIYUN_SESSION_KEY`. A user can reuse a session across entry applications only within the same signed tenant, user ID, OAuth client and upstream.
 
 ## Legacy gateway and Feishu setup
 
@@ -59,4 +63,4 @@ Use `describe_api` with a product and optional action to inspect the bundled cat
 
 Set `ALIYUN_MODE=oauth` and remove both static credentials. Set `ALIYUN_OAUTH_CLIENT_ID`, an optional `ALIYUN_OAUTH_CLIENT_SECRET`, `ALIYUN_OAUTH_REDIRECT_URI`, `ALIYUN_MCP_UPSTREAM` and a shared `ALIYUN_SESSION_KEY` generated with `openssl rand -base64 32`. The OAuth 2.1 application must allow the `/acs/mcp-server` scope and the registered HTTPS redirect URI ending in `/aliyun/oauth/callback`. Route that path to this process without logging query strings. Use a Streamable HTTP URL for an official Alibaba Cloud CN OpenAPI MCP server.
 
-Use `list_tools` to discover the configured server's tools, then `call_tool` with `action` and `parameters`. Optional `ALIYUN_OAUTH_SAFE_TOOLS` is an exact comma-separated list of audited, non-sensitive read-only tool names. Every other tool requires a separate confirmation. Each user signs in via a private Feishu link. A single-use state and PKCE bind the browser response to the waiting request. Access tokens are encrypted with AES-GCM and scoped to the Feishu app, requester, OAuth client and upstream. Refresh tokens are discarded. No static credential fallback is used.
+Use `call_tool` with `action` and `parameters`. Legacy mode also offers `list_tools` for discovery. Optional `ALIYUN_OAUTH_SAFE_TOOLS` is an exact comma-separated list of audited, non-sensitive read-only tool names. Every other tool requires a separate confirmation. Each user signs in via a private Feishu link. A single-use state and PKCE bind the browser response to the waiting request. Access tokens are encrypted with AES-GCM. Legacy sessions are scoped to the Feishu app, requester, OAuth client and upstream. Refresh tokens are discarded. No static credential fallback is used.

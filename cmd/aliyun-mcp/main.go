@@ -56,24 +56,23 @@ func serviceFromEnv() *service {
 	if err != nil {
 		log.Fatal(err)
 	}
-	// The managed AK path never needs the Feishu app, callbacks or Redis.
-	// OAuth still needs a separate, per-user sign-in step.
-	if s.infra == nil || s.mode == "oauth" {
+	// In managed mode only the entry Agent owns a Feishu application.
+	if s.infra == nil {
 		s.encryptKey = required("FEISHU_CARD_ENCRYPT_KEY")
 		app := required("FEISHU_APP_ID")
 		s.prefix = "aliyun:mcp:v1:" + app + ":"
 		s.feishu = newFeishuClient(app, required("FEISHU_APP_SECRET"))
-		s.db = redis.NewClient(&redis.Options{Addr: required("REDIS_ADDR"), Username: os.Getenv("REDIS_USERNAME"), Password: required("REDIS_PASSWORD"), ContextTimeoutEnabled: true})
 		s.feishu.identityType = strings.TrimSpace(os.Getenv("ALIYUN_FEISHU_IDENTITY_TYPE"))
-		if s.infra != nil {
-			// open_id is only valid within the original entry app.
-			s.feishu.identityType = "user_id"
-		}
 		switch s.feishu.recipientType() {
 		case "open_id", "user_id", "union_id":
 		default:
 			log.Fatal("invalid ALIYUN_FEISHU_IDENTITY_TYPE")
 		}
+	} else if s.mode == "oauth" {
+		s.prefix = "aliyun:mcp:a2a:v1:" + digest(s.infra.Issuer+"\x00"+s.infra.AgentID+"\x00"+s.infra.Service) + ":"
+	}
+	if s.infra == nil || s.mode == "oauth" {
+		s.db = redis.NewClient(&redis.Options{Addr: required("REDIS_ADDR"), Username: os.Getenv("REDIS_USERNAME"), Password: required("REDIS_PASSWORD"), ContextTimeoutEnabled: true})
 	}
 	for _, id := range strings.Split(required("MCP_ALLOWED_USERS"), ",") {
 		if id = strings.TrimSpace(id); id != "" {
@@ -181,7 +180,7 @@ func (s *service) routes() http.Handler {
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		handler.ServeHTTP(w, r)
 	})
-	if s.feishu != nil {
+	if s.infra == nil && s.feishu != nil {
 		m.HandleFunc("POST /aliyun/feishu/callback", s.feishuCallback)
 	}
 	if s.mode == "oauth" {
@@ -204,6 +203,13 @@ var toolName = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
 func textResult(text string) *mcp.CallToolResult {
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}}
 }
+
+func declinedResult() *mcp.CallToolResult {
+	result := textResult("本人已拒绝，未执行。")
+	result.IsError = true
+	return result
+}
+
 func (s *service) call(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	p := req.Params
 	d, err := s.infra.Verify(p.Name, p.Arguments, p.Meta)
@@ -216,7 +222,7 @@ func (s *service) call(ctx context.Context, req *mcp.CallToolRequest) (*mcp.Call
 	var caller cardIdentity
 	if d != nil {
 		args, id = d.Arguments(), d.IdentityID()
-		caller = cardIdentity{Requester: id, Recipient: d.UserID(), IdentityType: "user_id"}
+		caller = cardIdentity{Requester: id, Recipient: d.LocalUserID(), IdentityType: "user_id"}
 		var stop context.CancelFunc
 		ctx, stop = context.WithDeadline(ctx, d.Deadline())
 		defer stop()
@@ -267,7 +273,10 @@ func (s *service) call(ctx context.Context, req *mcp.CallToolRequest) (*mcp.Call
 	}
 	if s.mode == "oauth" {
 		// Pin the user's token before asking for operation-specific consent.
-		token, err = s.accessToken(ctx, caller)
+		token, err = s.accessToken(ctx, caller, d)
+		if errors.Is(err, confirmclient.ErrDeclined) {
+			return declinedResult(), nil
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -287,9 +296,7 @@ func (s *service) call(ctx context.Context, req *mcp.CallToolRequest) (*mcp.Call
 			// A known refusal is a tool result. A protocol error would leave
 			// the upstream agent unable to tell whether the write ran.
 			if errors.Is(err, confirmclient.ErrDeclined) {
-				result := textResult("本人已拒绝，未执行。")
-				result.IsError = true
-				return result, nil
+				return declinedResult(), nil
 			}
 		} else {
 			err = s.confirm(ctx, caller, in, purpose)
